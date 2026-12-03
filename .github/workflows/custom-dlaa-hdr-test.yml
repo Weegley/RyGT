@@ -1,0 +1,26 @@
+name: Custom DLAA HDR test launcher
+on:
+  push:
+    branches: [experiment/custom-dlaa-hdr]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./ci/build-windows.ps1 -Target Launcher -Flavor Release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: custom-dlaa-hdr-launcher
+          path: artifacts/launcher/RyGTLauncher.exe
+          if-no-files-found: error
+          retention-days: 7
