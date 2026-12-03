@@ -3671,13 +3671,13 @@ namespace RyGT
                             desktopHeight > 0 ? Math.Min(1080, desktopHeight) : 1080);
         }
 
-        static Dictionary<string, object> ReadGpuSettings(string root, GameInfo game)
+        static Dictionary<string, object> ReadGpuSettings(string root, GameInfo game, string sectionName = "GPU")
         {
             try {
                 var config = new System.Web.Script.Serialization.JavaScriptSerializer()
                     .DeserializeObject(File.ReadAllText(game.ConfigPath(root))) as Dictionary<string, object>;
                 object section;
-                if (config != null && config.TryGetValue("GPU", out section) && section is Dictionary<string, object>)
+                if (config != null && config.TryGetValue(sectionName, out section) && section is Dictionary<string, object>)
                     return (Dictionary<string, object>)section;
             } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { } catch (InvalidOperationException) { }
             return new Dictionary<string, object>();
@@ -3702,6 +3702,13 @@ namespace RyGT
                 object value;
                 return gpu.TryGetValue(key, out value) ? value : null;
             };
+            var vulkan = ReadGpuSettings(root, game, "Vulkan");
+            object identity;
+            string uuid = vulkan.TryGetValue("device_uuid", out identity) ? identity as string : null;
+            if (string.IsNullOrEmpty(uuid))
+                start.EnvironmentVariables.Remove("RYGT_VULKAN_DEVICE_UUID");
+            else
+                start.EnvironmentVariables["RYGT_VULKAN_DEVICE_UUID"] = uuid.ToLowerInvariant();
             ConfigurePro(start, game.Kind, setting);
             int count = CustomEnvironment.Apply(start, overrides);
             var env = start.EnvironmentVariables;
