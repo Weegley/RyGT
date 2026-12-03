@@ -202,7 +202,26 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
     LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
 
-    if (physical_device_index < 0) {
+    if (const char* uuid = std::getenv("RYGT_VULKAN_DEVICE_UUID"); uuid && *uuid) {
+        const std::string requested{uuid};
+        bool found = false;
+        for (size_t i = 0; i < physical_devices.size(); ++i) {
+            const auto chain = physical_devices[i].getProperties2<
+                vk::PhysicalDeviceProperties2, vk::PhysicalDeviceIDProperties>();
+            const auto& id = chain.get<vk::PhysicalDeviceIDProperties>();
+            std::string actual;
+            for (const auto byte : id.deviceUUID) {
+                actual += fmt::format("{:02x}", byte);
+            }
+            if (actual == requested) {
+                physical_device = physical_devices[i];
+                LOG_INFO(Render_Vulkan, "Selected Vulkan device by UUID {} (index {})", actual, i);
+                found = true;
+                break;
+            }
+        }
+        ASSERT_MSG(found, "Selected Vulkan device UUID {} is unavailable; choose another device or Automatic", requested);
+    } else if (physical_device_index < 0) {
         std::vector<
             std::tuple<size_t, vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMemoryProperties>>
             properties2{};
