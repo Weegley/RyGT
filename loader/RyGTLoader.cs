@@ -3982,10 +3982,10 @@ namespace RyGT
             return count;
         }
 
-        static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled)
+        static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled, bool experimentalHdrDlaa)
         {
             return enabled != "0" && !Equals(setting("native_renderer"), false) &&
-                !Equals(setting("hdr_allowed"), true) &&
+                (experimentalHdrDlaa || !Equals(setting("hdr_allowed"), true)) &&
                 App0Layout.FileContains(Path.Combine(root, "dlss", "ryGT_dlss.dll"), "RygtDlss_EvaluateTemporal\0") &&
                 File.Exists(Path.Combine(root, "dlss", "nvngx_dlss.dll")) &&
                 App0Layout.FileContains(Path.Combine(root, SwitchWalker.RendererFile), "RYGT_DLSS_OUTPUT_SIZE\0");
@@ -4022,7 +4022,7 @@ namespace RyGT
             bool fsr = !gts && !dlss && Equals(setting("fsr_enabled"), true) && !Equals(setting("fsr3_enabled"), false);
             string dlssMode = RenderResolution.SavedDlssMode(gts, setting);
             bool layoutReady = (dlss || fsr) && (pro == "off" || (!gts && pro == "1080p")) &&
-                (dlss ? SceneDlssAvailable(root, setting, env["RYGT_DLSS_GUEST_OUTPUT"])
+                (dlss ? SceneDlssAvailable(root, setting, env["RYGT_DLSS_GUEST_OUTPUT"], !gts && dlssMode == "native")
                       : SceneFsrAvailable(root, setting, env["RYGT_DLSS_GUEST_OUTPUT"])) &&
                 (dlssMode != "native" || env["RYGT_NATIVE_DLAA"] != "0");
             Func<string, object> shown = ShownUpscaling(root, game.Kind, setting);
@@ -4060,6 +4060,8 @@ namespace RyGT
             string upscalerName = dlss ? "DLSS" : "FSR 3.1";
             Size? input = null;
             if (temporal) {
+                if (!gts && dlss && dlssMode == "native" && Equals(setting("hdr_allowed"), true))
+                    AppendSetupLog(root, game.TitleId, "Experimental GT7 HDR + DLAA: native guest output enabled; HDR color compatibility is unverified.");
                 size = size ?? RenderResolution.NativeSize(RenderResolution.Auto, output);
                 dlssMode = RenderResolution.ResolveDlssMode(dlssMode, size.Value);
                 input = RenderResolution.DlssScene(size.Value, dlssMode);
@@ -4439,11 +4441,15 @@ namespace RyGT
                 bool previewFsr = fsrLayoutInstalled && !previewDlss && ReadSetting("GPU", "fsr_enabled", false) &&
                                   ReadSetting("GPU", "fsr3_enabled", true);
                 string chosenMode = nativeModes[native.SelectedIndex];
+                var current = ReadGpuSettings(root, info);
+                Func<string, object> previewSetting = k => current.ContainsKey(k) ? current[k] : null;
+                string previewPreset = RenderResolution.SavedDlssMode(gts, previewSetting);
+                bool hdrDlaa = !gts && previewDlss && previewPreset == "native" && ReadSetting("GPU", "hdr_allowed", false);
                 bool layoutPreview = dlssLayoutInstalled && (SavedProMode() == "off" || (!gts && SavedProMode() == "1080p")) &&
                     (previewDlss || previewFsr) && ReadSetting("GPU", "native_renderer", true) &&
-                    !ReadSetting("GPU", "hdr_allowed", false) &&
-                    Environment.GetEnvironmentVariable("RYGT_DLSS_GUEST_OUTPUT") != "0";
-                var current = ReadGpuSettings(root, info);
+                    (!ReadSetting("GPU", "hdr_allowed", false) || (hdrDlaa && SceneDlssAvailable(root, previewSetting, Environment.GetEnvironmentVariable("RYGT_DLSS_GUEST_OUTPUT"), true))) &&
+                    Environment.GetEnvironmentVariable("RYGT_DLSS_GUEST_OUTPUT") != "0" &&
+                    (previewPreset != "native" || Environment.GetEnvironmentVariable("RYGT_NATIVE_DLAA") != "0");
                 if (layoutPreview) {
                     current = new Dictionary<string, object>(current);
                     current["dlss_enabled"] = current["fsr_enabled"] = false;
@@ -4463,7 +4469,7 @@ namespace RyGT
                     effective.Text = "Scene " + input.Width + " × " + input.Height + "  →  " +
                         (previewFsr ? (preset == "native" ? "FSR 3.1 Native AA " : "FSR 3.1 ") :
                          preset == "native" ? "DLAA " : "DLSS ") + dlssOutput.Width + " × " + dlssOutput.Height +
-                        "  →  " + displayed;
+                        "  →  " + displayed + (hdrDlaa ? " (experimental HDR + DLAA)" : "");
                 } else
                     effective.Text = (plan.Scene.HasValue ? "Rendered at " + plan.Scene.Value.Width + " × " + plan.Scene.Value.Height
                                                           : "Game default render resolution") + "  →  " + displayed;
