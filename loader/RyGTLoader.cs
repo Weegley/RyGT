@@ -3982,7 +3982,7 @@ namespace RyGT
             return count;
         }
 
-        static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled, bool experimentalHdrDlaa)
+        static bool SceneDlssAvailable(string root, Func<string, object> setting, string enabled, bool experimentalHdrDlaa = false)
         {
             return enabled != "0" && !Equals(setting("native_renderer"), false) &&
                 (experimentalHdrDlaa || !Equals(setting("hdr_allowed"), true)) &&
