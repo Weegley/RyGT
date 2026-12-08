@@ -327,10 +327,12 @@ public:
         return true;
     }
 
-    bool Present(VkImage source) {
+    bool Present(VkImage source, bool generated = false) {
         auto& slot = slots[next_slot];
 
         if (!async_enabled) {
+            slot.generated = generated;
+
             if (!SubmitCopy(slot, source) ||
                 !PresentSlotImage(slot)) {
                 return false;
@@ -357,6 +359,8 @@ public:
                 return false;
             }
         }
+
+        slot.generated = generated;
 
         if (!SubmitCopy(slot, source)) {
             return false;
@@ -540,6 +544,13 @@ private:
                 std::chrono::duration<double, std::milli>(
                     now - last_present).count();
 
+            const unsigned transition =
+                (last_generated ? 2u : 0u) |
+                (slot.generated ? 1u : 0u);
+
+            transition_sum[transition] += ms;
+            ++transition_count[transition];
+
             pacing_sum += ms;
             pacing_min = std::min(pacing_min, ms);
             pacing_max = std::max(pacing_max, ms);
@@ -551,6 +562,20 @@ private:
                     pacing_sum / pacing_count,
                     pacing_min, pacing_max);
 
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (transition_count[i]) {
+                        LOG_INFO(Render_Vulkan,
+                            "HYBRID-CADENCE: {}->{} count={} avg={:.3f}ms",
+                            (i & 2) ? "FG" : "REAL",
+                            (i & 1) ? "FG" : "REAL",
+                            transition_count[i],
+                            transition_sum[i] / transition_count[i]);
+                    }
+                }
+
+                transition_sum.fill(0);
+                transition_count.fill(0);
+
                 pacing_count = 0;
                 pacing_sum = 0;
                 pacing_min = 1e9;
@@ -559,6 +584,7 @@ private:
         }
 
         last_present = now;
+        last_generated = slot.generated;
 
         if (++frames == 1 || frames % 600 == 0) {
             LOG_INFO(Render_Vulkan,
@@ -808,6 +834,7 @@ private:
         VkDeviceMemory shared_memory{};
         VkCommandBuffer command{};
         VkFence fence{};
+        bool generated{};
     };
 
     static constexpr uint32_t slot_count = 3;
@@ -849,6 +876,10 @@ private:
     double pacing_sum{};
     double pacing_min{1e9};
     double pacing_max{};
+
+    bool last_generated{};
+    std::array<double, 4> transition_sum{};
+    std::array<uint32_t, 4> transition_count{};
 };
 
 #endif

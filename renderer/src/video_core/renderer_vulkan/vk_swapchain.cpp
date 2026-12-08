@@ -659,7 +659,7 @@ bool Swapchain::Present(u64 anti_lag_frame) {
             const bool generated_presented =
                 hybrid_hdr->Present(
                     static_cast<VkImage>(
-                        framegen.GetGeneratedImage()));
+                        framegen.GetGeneratedImage()), true);
 
             RytyFrameGen::ReportWorking(generated_presented);
         }
