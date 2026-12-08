@@ -1276,13 +1276,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 }
 
 #ifdef RYTY_GPU
-void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format) {
+void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format,
+                                       vk::ImageView scene_view, vk::Extent2D scene_size) {
     auto& snapshot = frame.framegen_scene;
-    if (!snapshot.inputs.valid || !snapshot.hudless_scene_valid) return;
+    if (!snapshot.inputs.valid || (!snapshot.hudless_scene_valid && !scene_view)) return;
     const int timing = RytyFrameGen::BeginGpuTiming(cmd, snapshot.inputs.sequence, 1);
-    const auto output_format = swapchain.GetSurfaceFormat().format;
+    const auto output_format = swapchain.IsHybridHDR()
+        ? vk::Format::eA2B10G10R10UnormPack32
+        : swapchain.GetSurfaceFormat().format;
     const vk::Extent2D output_size{frame.width, frame.height};
-    if (!snapshot.hudless_scene_view) {
+    if (!scene_view && !snapshot.hudless_scene_view) {
         snapshot.hudless_scene_view = Check<"create FG HUD-less input view">(
             instance.GetDevice().createImageViewUnique({.image = snapshot.hudless_scene,
                 .viewType = vk::ImageViewType::e2D, .format = input_format,
@@ -1294,7 +1297,9 @@ void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk:
         snapshot.hudless_output.Create({.imageType = vk::ImageType::e2D, .format = output_format,
             .extent = {frame.width, frame.height, 1}, .mipLevels = 1, .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled});
+            .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                     vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferSrc});
         snapshot.hudless_output_view = Check<"create FG HUD-less output view">(
             instance.GetDevice().createImageViewUnique({.image = snapshot.hudless_output,
                 .viewType = vk::ImageViewType::e2D, .format = output_format,
@@ -1322,7 +1327,11 @@ void Presenter::PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk:
     hudless.image = snapshot.hudless_output; hudless.image_view = *snapshot.hudless_output_view;
     hudless.image_view_format = snapshot.hudless_output_format;
     hudless.is_hdr = frame.is_hdr;
-    pp_pass.Render(cmd, *snapshot.hudless_scene_view, snapshot.hudless_scene_size,
+    if (!scene_view) {
+        scene_view = *snapshot.hudless_scene_view;
+        scene_size = snapshot.hudless_scene_size;
+    }
+    pp_pass.Render(cmd, scene_view, scene_size,
                    hudless, pp_settings, {}, false);
     auto after = before;
     after.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
@@ -1457,8 +1466,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                 attempts, accepted, scene_sequence - 1, copied);
         }
 
-        // Diagnostic stage: do not feed the new inputs to FG yet.
-        frame->framegen_scene.inputs.valid = false;
+        // The captured depth and motion snapshot is consumed by FG.
     }
     if (!display) {
         return PrepareBlankFrame(false, frame);
@@ -1756,7 +1764,42 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    PrepareHudlessReference(*frame, pass_cmdbuf, view_format);
+    if (swapchain.IsHybridHDR() && RytyFrameGen::Requested() &&
+        frame->framegen_scene.inputs.valid) {
+        static u64 probes{};
+        static u64 split_frames{};
+
+        const bool split = display->hud_black && display->hud_white;
+        ++probes;
+        if (split) ++split_frames;
+
+        if (probes <= 10 || probes % 600 == 0) {
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-HUD: frames={} split_frames={} split={} race={} output_view={} ui_layer={} image={}x{} hdr={}",
+                probes, split_frames, split, display->hud_race,
+                bool(display->output_view), bool(ui_layer_view),
+                image_size.width, image_size.height, frame->is_hdr);
+        }
+    }
+
+    if (swapchain.IsHybridHDR() && RytyFrameGen::Requested() &&
+        frame->framegen_scene.inputs.valid &&
+        !frame->framegen_scene.hudless_scene_valid &&
+        display->hud_black && display->hud_white &&
+        !display->output_view && !ui_layer_view) {
+        PrepareHudlessReference(*frame, pass_cmdbuf, view_format,
+                                 image_view, image_size);
+
+        static u64 hudless_frames{};
+        if (++hudless_frames <= 10 || hudless_frames % 600 == 0) {
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-HUDLESS: count={} input={}x{} output={}x{}",
+                hudless_frames, image_size.width, image_size.height,
+                frame->width, frame->height);
+        }
+    } else {
+        PrepareHudlessReference(*frame, pass_cmdbuf, view_format);
+    }
     // GT7-UW: the HUD at 16:9, centred over the stretched picture.
     auto hud_settings = pp_settings;
     if (display->hud_black && display->hud_white && frame->width > 0) {
@@ -2349,8 +2392,171 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                                 !Libraries::SystemService::IsSplashVisible());
 #endif
 #ifdef RYTY_GPU
+        auto& snapshot = frame->framegen_scene;
+        auto fg_inputs = snapshot.inputs;
+
+        if (swapchain.IsHybridHDR() && RytyFrameGen::Requested() &&
+            fg_inputs.valid && fg_inputs.hudless) {
+
+            const auto target = swapchain.GetExtent();
+            const auto source = fg_inputs.hudless_size;
+            const auto rect = framegen_picture;
+
+            const bool valid_rect =
+                source.width && source.height &&
+                rect.offset.x >= 0 && rect.offset.y >= 0 &&
+                rect.extent.width && rect.extent.height &&
+                u64(rect.offset.x) + rect.extent.width <= target.width &&
+                u64(rect.offset.y) + rect.extent.height <= target.height;
+
+            if (!valid_rect) {
+                fg_inputs.hudless = vk::Image{};
+                fg_inputs.hudless_view = vk::ImageView{};
+            } else if (source != target ||
+                       rect.extent != target ||
+                       rect.offset.x != 0 || rect.offset.y != 0) {
+
+                if (snapshot.hybrid_hudless_size != target ||
+                    snapshot.hybrid_hudless_format != fg_inputs.hudless_format) {
+
+                    snapshot.hybrid_hudless_view.reset();
+                    snapshot.hybrid_hudless = VideoCore::UniqueImage{
+                        instance.GetDevice(), instance.GetAllocator()};
+
+                    snapshot.hybrid_hudless.Create({
+                        .imageType = vk::ImageType::e2D,
+                        .format = fg_inputs.hudless_format,
+                        .extent = {target.width, target.height, 1},
+                        .mipLevels = 1,
+                        .arrayLayers = 1,
+                        .samples = vk::SampleCountFlagBits::e1,
+                        .usage = vk::ImageUsageFlagBits::eTransferDst |
+                                 vk::ImageUsageFlagBits::eSampled});
+
+                    snapshot.hybrid_hudless_view = Check<"create hybrid FG HUD-less view">(
+                        instance.GetDevice().createImageViewUnique({
+                            .image = snapshot.hybrid_hudless,
+                            .viewType = vk::ImageViewType::e2D,
+                            .format = fg_inputs.hudless_format,
+                            .subresourceRange = {
+                                vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+
+                    snapshot.hybrid_hudless_size = target;
+                    snapshot.hybrid_hudless_format = fg_inputs.hudless_format;
+                }
+
+                const vk::ImageSubresourceRange range{
+                    vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+
+                const vk::ImageSubresourceLayers layers{
+                    vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+
+                const auto barrier = [&](vk::Image image,
+                                         vk::ImageLayout old_layout,
+                                         vk::ImageLayout new_layout,
+                                         vk::AccessFlags src_access,
+                                         vk::AccessFlags dst_access) {
+                    const vk::ImageMemoryBarrier b{
+                        .srcAccessMask = src_access,
+                        .dstAccessMask = dst_access,
+                        .oldLayout = old_layout,
+                        .newLayout = new_layout,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = image,
+                        .subresourceRange = range};
+
+                    cmdbuf.pipelineBarrier(
+                        vk::PipelineStageFlagBits::eAllCommands,
+                        vk::PipelineStageFlagBits::eAllCommands,
+                        {}, {}, {}, b);
+                };
+
+                const vk::Image dst = snapshot.hybrid_hudless;
+
+                barrier(fg_inputs.hudless,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::ImageLayout::eTransferSrcOptimal,
+                    vk::AccessFlagBits::eMemoryWrite |
+                    vk::AccessFlagBits::eShaderRead,
+                    vk::AccessFlagBits::eTransferRead);
+
+                barrier(dst,
+                    vk::ImageLayout::eUndefined,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    {}, vk::AccessFlagBits::eTransferWrite);
+
+                cmdbuf.clearColorImage(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ClearColorValue{std::array<float, 4>{0, 0, 0, 1}},
+                    range);
+
+                barrier(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::AccessFlagBits::eTransferWrite,
+                    vk::AccessFlagBits::eTransferWrite);
+
+                if (source == rect.extent) {
+                    const vk::ImageCopy copy{
+                        .srcSubresource = layers,
+                        .srcOffset = {0, 0, 0},
+                        .dstSubresource = layers,
+                        .dstOffset = {rect.offset.x, rect.offset.y, 0},
+                        .extent = {source.width, source.height, 1}};
+
+                    cmdbuf.copyImage(
+                        fg_inputs.hudless, vk::ImageLayout::eTransferSrcOptimal,
+                        dst, vk::ImageLayout::eTransferDstOptimal, copy);
+                } else {
+                    const vk::ImageBlit blit{
+                        .srcSubresource = layers,
+                        .srcOffsets = std::array<vk::Offset3D, 2>{
+                            vk::Offset3D{0, 0, 0},
+                            vk::Offset3D{s32(source.width), s32(source.height), 1}},
+                        .dstSubresource = layers,
+                        .dstOffsets = std::array<vk::Offset3D, 2>{
+                            vk::Offset3D{rect.offset.x, rect.offset.y, 0},
+                            vk::Offset3D{
+                                rect.offset.x + s32(rect.extent.width),
+                                rect.offset.y + s32(rect.extent.height), 1}}};
+
+                    cmdbuf.blitImage(
+                        fg_inputs.hudless, vk::ImageLayout::eTransferSrcOptimal,
+                        dst, vk::ImageLayout::eTransferDstOptimal,
+                        blit, vk::Filter::eNearest);
+                }
+
+                barrier(fg_inputs.hudless,
+                    vk::ImageLayout::eTransferSrcOptimal,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::AccessFlagBits::eTransferRead,
+                    vk::AccessFlagBits::eShaderRead);
+
+                barrier(dst,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::AccessFlagBits::eTransferWrite,
+                    vk::AccessFlagBits::eShaderRead);
+
+                fg_inputs.hudless = dst;
+                fg_inputs.hudless_view = snapshot.hybrid_hudless_view.get();
+                fg_inputs.hudless_size = target;
+
+                static u64 padded{};
+                if (++padded <= 10 || padded % 600 == 0) {
+                    LOG_INFO(Render_Vulkan,
+                        "HYBRID-FG-HUD-PAD: count={} source={}x{} target={}x{} rect=({},{} {}x{})",
+                        padded, source.width, source.height,
+                        target.width, target.height,
+                        rect.offset.x, rect.offset.y,
+                        rect.extent.width, rect.extent.height);
+                }
+            }
+        }
+
         swapchain.PrepareFrameGeneration(cmdbuf,
-            frame->framegen_scene.inputs.valid ? &frame->framegen_scene.inputs : nullptr,
+            fg_inputs.valid ? &fg_inputs : nullptr,
             is_game_frame && !is_reusing_frame && !Libraries::SystemService::IsSplashVisible(),
             framegen_picture);
 #else

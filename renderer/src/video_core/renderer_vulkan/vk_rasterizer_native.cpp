@@ -1089,13 +1089,23 @@ static bool IsPrimaryDisplayExtent(vk::Extent2D extent) {
            g_display_slots[0].extent == extent;
 }
 
+static bool HybridFgHudSplitRequested() {
+    const char* hdr = std::getenv("RYGT_HYBRID_HDR");
+    const char* hud = std::getenv("RYGT_HYBRID_FG_HUD");
+
+    return hdr && hdr[0] == '1' &&
+           hud && hud[0] == '1' &&
+           RytyFrameGen::Requested();
+}
+
 bool NativeRenderer::HudSplitOn() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
         // Merge (shadGT): GT7-UW splits GT7's HUD only; GT Sport keeps its own WIDE HUD handling.
         // DLSS-GT7-001: the temporal prototype wants the HUD out of the picture DLSS scales (its
         // pixels would take the scene's motion vectors); it is laid over the result as here.
-        return Common::IsGt7() && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested()) &&
+        return Common::IsGt7() && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested() ||
+                                  HybridFgHudSplitRequested()) &&
                !(env && env[0] == '0');
     }();
     return on;
@@ -1389,7 +1399,8 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
 bool NativeRenderer::HudSplitNow() const {
     // DLSS-GT7-001: not in a menu frame whose interface goes through DLSS (NoteTemporalDraw).
     return !center_wide_menu && HudSplitOn() && (RytyDisplayAspect() > 0.0f ||
-                            (temporal.frame == frame && temporal.through_frame != frame));
+                            (temporal.frame == frame && temporal.through_frame != frame) ||
+                            (HybridFgHudSplitRequested() && RytyGtsInRace()));
 }
 
 // DLSS-GT7-001: the prototype's HUD pictures are twice the display's size, and the HUD's draws

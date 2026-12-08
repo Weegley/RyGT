@@ -504,7 +504,8 @@ bool FrameGen::CreateManual(const Instance& instance,
         FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     desc.header.pNext = &backend.header;
 
-    desc.flags = FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+    desc.flags = FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE |
+                 FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
 
     desc.displaySize = {size.width, size.height};
     desc.maxRenderSize = {size.width, size.height};
@@ -554,6 +555,9 @@ void FrameGen::Destroy() {
     manual_mode = false;
     manual_prepared = false;
     manual_reset = true;
+    manual_previous_scene = false;
+    manual_previous_scene_size = {};
+    manual_previous_sequence = 0;
     manual_picture = {};
     manual_generated_image.Destroy();
     g_shown_frames.store(0, std::memory_order_relaxed);
@@ -622,6 +626,33 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     const bool scene_valid = scene && scene->valid && scene->depth && scene->motion &&
         scene->size.width && scene->size.height && scene->size.width <= display_size.width &&
         scene->size.height <= display_size.height;
+
+    if (manual_mode) {
+        const auto current_size = scene_valid ? scene->size : size;
+
+        const bool changed =
+            scene_valid != manual_previous_scene ||
+            current_size != manual_previous_scene_size ||
+            (scene_valid && manual_previous_scene &&
+             scene->sequence != manual_previous_sequence + 1);
+
+        if (changed) {
+            manual_reset = true;
+
+            static u64 resets{};
+            if (++resets <= 20 || resets % 600 == 0) {
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-FG-INPUT: reset={} frame={} real_scene={} size={}x{}",
+                    resets, frame_id, scene_valid,
+                    current_size.width, current_size.height);
+            }
+        }
+
+        manual_previous_scene = scene_valid;
+        manual_previous_scene_size = current_size;
+        manual_previous_sequence = scene_valid ? scene->sequence : 0;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const float delta_ms =
         last_prepare.time_since_epoch().count() == 0
@@ -698,6 +729,25 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     config.allowAsyncWorkloads = false;
     const bool hudless_valid = scene_valid && scene->hudless && scene->hudless_size == size &&
                                scene->hudless_format == format;
+    if (manual_mode && scene_valid && scene->hudless) {
+        static u64 checked{};
+        static u64 accepted{};
+
+        ++checked;
+        if (hudless_valid) ++accepted;
+
+        if (checked <= 10 || checked % 600 == 0) {
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-HUD-CHECK: checked={} accepted={} valid={} size={}x{} expected={}x{} format={} expected_format={}",
+                checked, accepted, hudless_valid,
+                scene->hudless_size.width,
+                scene->hudless_size.height,
+                size.width, size.height,
+                vk::to_string(scene->hudless_format),
+                vk::to_string(format));
+        }
+    }
+
     config.HUDLessColor = hudless_valid
         ? Resource(scene->hudless, scene->hudless_format, scene->hudless_size,
                    FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ)

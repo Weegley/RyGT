@@ -40,6 +40,11 @@ struct SceneSnapshot {
     vk::Format hudless_output_format{};
     bool hudless_scene_initialized{}, hudless_output_initialized{};
     bool hudless_scene_valid{};
+
+    VideoCore::UniqueImage hybrid_hudless;
+    vk::UniqueImageView hybrid_hudless_view;
+    vk::Extent2D hybrid_hudless_size{};
+    vk::Format hybrid_hudless_format{};
 };
 
 /// ryGT: AMD FSR 3.1 frame generation (amd_fidelityfx_vk.dll, GPU.framegen_enabled). FidelityFX
@@ -110,6 +115,9 @@ private:
     VideoCore::UniqueImage manual_generated_image;
     bool manual_prepared{};
     bool manual_reset{true};
+    bool manual_previous_scene{};
+    vk::Extent2D manual_previous_scene_size{};
+    u64 manual_previous_sequence{};
     vk::Rect2D manual_picture{};
     bool manual_mode{};
     bool hdr_output{};
