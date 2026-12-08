@@ -139,6 +139,10 @@ public:
     ) {
 #ifdef RYTY_GPU
         if (IsHybridHDR()) {
+            if (framegen.ManualActive()) {
+                framegen.Prepare(cmdbuf, {}, extent, needs_hdr,
+                                 scene, fresh_frame, picture);
+            }
             return;
         }
         framegen.Prepare(cmdbuf, swapchain, extent, needs_hdr, scene, fresh_frame, picture);

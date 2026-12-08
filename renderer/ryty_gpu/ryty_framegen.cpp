@@ -696,7 +696,9 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
         ? Resource(scene->hudless, scene->hudless_format, scene->hudless_size,
                    FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ)
         : FfxApiResource{};
-    config.flags = 0;
+    config.flags = manual_mode
+        ? FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
+        : 0;
     config.onlyPresentGenerated = false;
     // FIX-SGT-199: only the picture's area (a 16:9 picture on a 16:10 screen has black bars
     // above and below, which generation otherwise filled with an after-image of the motion).
@@ -742,7 +744,9 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
     prepare.header.pNext = &camera.header;
     prepare.frameID = frame_id;
-    prepare.flags = 0;
+    prepare.flags = manual_mode
+        ? FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
+        : 0;
     prepare.commandList = static_cast<VkCommandBuffer>(cmdbuf);
     const vk::Extent2D input_size = scene_valid ? scene->size : size;
     prepare.renderSize = {input_size.width, input_size.height};
@@ -766,6 +770,12 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     if (timing >= 0) g_timing.cpu_armed.store(true, std::memory_order_relaxed);
     result = g_api.dispatch(reinterpret_cast<ffxContext*>(&framegen_context), &prepare.header);
     g_timing.End(cmdbuf, timing);
+
+    if (manual_mode && frame_id <= 5) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-FG: prepare frame={} result={} scene={} fresh={} hudless={}",
+            frame_id, result, scene_valid, fresh_frame, hudless_valid);
+    }
     if (result != FFX_API_RETURN_OK) {
         static bool logged = false;
         if (!logged) {
