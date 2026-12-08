@@ -139,9 +139,15 @@ public:
     ) {
 #ifdef RYTY_GPU
         if (IsHybridHDR()) {
+            hybrid_generated_ready = false;
+
             if (framegen.ManualActive()) {
                 framegen.Prepare(cmdbuf, {}, extent, needs_hdr,
                                  scene, fresh_frame, picture);
+
+                hybrid_generated_ready =
+                    framegen.GenerateManual(
+                        cmdbuf, images[image_index]);
             }
             return;
         }
@@ -151,6 +157,10 @@ public:
     }
 
 private:
+#ifdef RYTY_GPU
+    bool hybrid_generated_ready{};
+#endif
+
     /// Selects the best available swapchain image format
     void FindPresentFormat();
 

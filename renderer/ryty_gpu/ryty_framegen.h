@@ -60,6 +60,13 @@ public:
     bool CreateManual(const Instance& instance,
                       vk::Extent2D size, vk::Format output_format);
 
+    bool GenerateManual(vk::CommandBuffer cmdbuf,
+                        vk::Image source);
+
+    vk::Image GetGeneratedImage() const {
+        return manual_generated_image;
+    }
+
     bool ManualActive() const {
         return manual_mode && framegen_context != nullptr;
     }
@@ -100,6 +107,10 @@ private:
     std::chrono::steady_clock::time_point last_log{};
     vk::Extent2D display_size{};
     vk::Format format{};
+    VideoCore::UniqueImage manual_generated_image;
+    bool manual_prepared{};
+    bool manual_reset{true};
+    vk::Rect2D manual_picture{};
     bool manual_mode{};
     bool hdr_output{};
     u64 frame_id{};

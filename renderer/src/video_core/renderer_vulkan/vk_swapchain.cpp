@@ -651,6 +651,19 @@ bool Swapchain::Present(u64 anti_lag_frame) {
 
         instance.AntiLagPresent(anti_lag_frame);
 
+#ifdef RYTY_GPU
+        if (hybrid_generated_ready) {
+            hybrid_generated_ready = false;
+
+            const bool generated_presented =
+                hybrid_hdr->Present(
+                    static_cast<VkImage>(
+                        framegen.GetGeneratedImage()));
+
+            RytyFrameGen::ReportWorking(generated_presented);
+        }
+#endif
+
         const bool result = hybrid_hdr->Present(
             static_cast<VkImage>(images[image_index]));
 

@@ -552,6 +552,10 @@ bool FrameGen::CreateManual(const Instance& instance,
 
 void FrameGen::Destroy() {
     manual_mode = false;
+    manual_prepared = false;
+    manual_reset = true;
+    manual_picture = {};
+    manual_generated_image.Destroy();
     g_shown_frames.store(0, std::memory_order_relaxed);
     ReportWorking(false);
     g_generation_window = {};
@@ -610,6 +614,8 @@ vk::Result FrameGen::Present(vk::Queue queue, const vk::PresentInfoKHR& info) co
 
 void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk::Extent2D size,
                        bool hdr, const SceneInputs* scene, bool fresh_frame, vk::Rect2D picture) {
+    manual_prepared = false;
+
     if (!framegen_context) {
         return;
     }
@@ -810,7 +816,167 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
                 input_size.width, input_size.height, scene->sequence, frame_id,
                 scene->jitter_x, scene->jitter_y, config.frameGenerationEnabled, hudless_valid);
     }
+    if (manual_mode) {
+        manual_prepared = result == FFX_API_RETURN_OK;
+        manual_picture.offset.x = config.generationRect.left;
+        manual_picture.offset.y = config.generationRect.top;
+        manual_picture.extent.width = config.generationRect.width;
+        manual_picture.extent.height = config.generationRect.height;
+
+        if (!manual_prepared) {
+            manual_reset = true;
+        }
+    }
+
     (void)hdr;
+}
+
+bool FrameGen::GenerateManual(vk::CommandBuffer cmdbuf,
+                              vk::Image source) {
+    if (!ManualActive() || !manual_prepared || !source) {
+        manual_reset = true;
+        return false;
+    }
+
+    manual_prepared = false;
+
+    const bool first_image =
+        !static_cast<vk::Image>(manual_generated_image);
+
+    if (first_image) {
+        manual_generated_image =
+            VideoCore::UniqueImage(device, allocator);
+
+        manual_generated_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {
+                display_size.width,
+                display_size.height,
+                1
+            },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eStorage |
+                     vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferSrc |
+                     vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+    }
+
+    const vk::Image output = manual_generated_image;
+
+    constexpr vk::ImageSubresourceRange range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .levelCount = 1,
+        .layerCount = 1,
+    };
+
+    const auto transition = [&](
+        vk::Image image,
+        vk::ImageLayout old_layout,
+        vk::ImageLayout new_layout,
+        vk::AccessFlags src_access,
+        vk::AccessFlags dst_access) {
+
+        const vk::ImageMemoryBarrier barrier{
+            .srcAccessMask = src_access,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+
+        cmdbuf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands,
+            vk::PipelineStageFlagBits::eAllCommands,
+            {}, {}, {}, barrier);
+    };
+
+    transition(source,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::AccessFlagBits::eMemoryWrite |
+        vk::AccessFlagBits::eTransferRead,
+        vk::AccessFlagBits::eShaderRead);
+
+    transition(output,
+        first_image
+            ? vk::ImageLayout::eUndefined
+            : vk::ImageLayout::eTransferSrcOptimal,
+        vk::ImageLayout::eGeneral,
+        first_image
+            ? vk::AccessFlags{}
+            : vk::AccessFlags{vk::AccessFlagBits::eTransferRead},
+        vk::AccessFlagBits::eShaderWrite);
+
+    ffxDispatchDescFrameGeneration desc{};
+    desc.header.type =
+        FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+
+    desc.commandList =
+        static_cast<VkCommandBuffer>(cmdbuf);
+
+    desc.presentColor = Resource(
+        source, format, display_size,
+        FFX_API_RESOURCE_USAGE_READ_ONLY,
+        FFX_API_RESOURCE_STATE_COMPUTE_READ);
+
+    desc.outputs[0] = Resource(
+        output, format, display_size,
+        FFX_API_RESOURCE_USAGE_UAV,
+        FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    desc.numGeneratedFrames = 1;
+    desc.reset = manual_reset || first_image;
+
+    desc.backbufferTransferFunction =
+        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
+
+    desc.minMaxLuminance[0] = 0.0001f;
+    desc.minMaxLuminance[1] = 1000.0f;
+
+    desc.generationRect = {
+        manual_picture.offset.x,
+        manual_picture.offset.y,
+        static_cast<int32_t>(manual_picture.extent.width),
+        static_cast<int32_t>(manual_picture.extent.height)
+    };
+
+    desc.frameID = frame_id;
+
+    const bool resetting = desc.reset;
+
+    const auto result =
+        DispatchGeneration(&desc, &framegen_context);
+
+    transition(source,
+        vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::AccessFlagBits::eShaderRead,
+        vk::AccessFlagBits::eTransferRead);
+
+    transition(output,
+        vk::ImageLayout::eGeneral,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::AccessFlagBits::eShaderWrite,
+        vk::AccessFlagBits::eTransferRead);
+
+    if (frame_id <= 10 || frame_id % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-FG: dispatch frame={} result={} generated={} reset={}",
+            frame_id, result, desc.numGeneratedFrames, resetting);
+    }
+
+    manual_reset = result != FFX_API_RETURN_OK;
+
+    return !manual_reset && !resetting &&
+           desc.numGeneratedFrames > 0;
 }
 
 void FrameGen::CreateAuxImages(vk::CommandBuffer cmdbuf, vk::Extent2D size) {
