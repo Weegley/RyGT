@@ -220,6 +220,21 @@ public:
         frame_width = width;
         frame_height = height;
 
+        const char* async_setting =
+            std::getenv("RYGT_HYBRID_HDR_ASYNC");
+
+        async_enabled =
+            async_setting && async_setting[0] == '1';
+
+        if (async_enabled) {
+            worker = std::thread([this] {
+                PresenterLoop();
+            });
+        }
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-ASYNC: enabled={}", async_enabled);
+
         LOG_INFO(Render_Vulkan,
             "HYBRID-HDR3: DXGI HDR10 backend created {}x{}, {} slots",
             width, height, slot_count);
@@ -314,6 +329,70 @@ public:
 
     bool Present(VkImage source) {
         auto& slot = slots[next_slot];
+
+        if (!async_enabled) {
+            if (!SubmitCopy(slot, source) ||
+                !PresentSlotImage(slot)) {
+                return false;
+            }
+
+            next_slot = (next_slot + 1) % slot_count;
+            return true;
+        }
+
+        {
+            std::unique_lock lock(queue_mutex);
+
+            if (!queue_cv.wait_for(
+                    lock, std::chrono::seconds(10), [this] {
+                        return pending < slot_count ||
+                               worker_failed || stopping;
+                    })) {
+                LOG_ERROR(Render_Vulkan,
+                    "HYBRID-ASYNC: free slot timeout");
+                return false;
+            }
+
+            if (worker_failed || stopping) {
+                return false;
+            }
+        }
+
+        if (!SubmitCopy(slot, source)) {
+            return false;
+        }
+
+        // Keep the source image alive until its copy completes.
+        const auto device =
+            static_cast<VkDevice>(instance.GetDevice());
+
+        auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+
+        if (vk.vkWaitForFences(
+                device, 1, &slot.fence, VK_TRUE,
+                10000000000ULL) != VK_SUCCESS) {
+            return false;
+        }
+
+        {
+            std::lock_guard lock(queue_mutex);
+
+            if (worker_failed || stopping) {
+                return false;
+            }
+
+            ++pending;
+            next_slot = (next_slot + 1) % slot_count;
+        }
+
+        queue_cv.notify_all();
+        return true;
+    }
+
+private:
+    struct PresentSlot;
+
+    bool SubmitCopy(PresentSlot& slot, VkImage source) {
         auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
 
         const auto device =
@@ -409,6 +488,15 @@ public:
             return false;
         }
 
+        return true;
+    }
+
+    bool PresentSlotImage(PresentSlot& slot) {
+        auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+
+        const auto device =
+            static_cast<VkDevice>(instance.GetDevice());
+
         if (vk.vkWaitForFences(
                 device, 1, &slot.fence, VK_TRUE,
                 10000000000ULL) != VK_SUCCESS) {
@@ -444,8 +532,6 @@ public:
             return false;
         }
 
-        next_slot = (next_slot + 1) % slot_count;
-
         if (++frames == 1 || frames % 600 == 0) {
             LOG_INFO(Render_Vulkan,
                 "HYBRID-HDR3: presented {} HDR frames", frames);
@@ -454,8 +540,52 @@ public:
         return true;
     }
 
-private:
-    struct PresentSlot;
+    void PresenterLoop() {
+        SetThreadDescription(
+            GetCurrentThread(), L"shadGT:HybridPresenter");
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-ASYNC: presenter thread started");
+
+        for (;;) {
+            {
+                std::unique_lock lock(queue_mutex);
+
+                queue_cv.wait(lock, [this] {
+                    return pending != 0 || stopping;
+                });
+
+                if (pending == 0 && stopping) {
+                    break;
+                }
+            }
+
+            const bool result =
+                PresentSlotImage(slots[read_slot]);
+
+            {
+                std::lock_guard lock(queue_mutex);
+
+                if (!result) {
+                    worker_failed = true;
+                } else {
+                    read_slot = (read_slot + 1) % slot_count;
+                    --pending;
+                }
+            }
+
+            queue_cv.notify_all();
+
+            if (!result) {
+                LOG_ERROR(Render_Vulkan,
+                    "HYBRID-ASYNC: presentation failed");
+                break;
+            }
+        }
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-ASYNC: presenter thread stopped");
+    }
 
     bool ImportTexture(PresentSlot& slot,
                        VkDevice device, VkPhysicalDevice gpu,
@@ -576,6 +706,17 @@ private:
     }
 
     void Destroy() {
+        {
+            std::lock_guard lock(queue_mutex);
+            stopping = true;
+        }
+
+        queue_cv.notify_all();
+
+        if (worker.joinable()) {
+            worker.join();
+        }
+
         auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
 
         const auto device =
@@ -644,6 +785,16 @@ private:
     static constexpr uint32_t slot_count = 3;
     std::array<PresentSlot, slot_count> slots{};
     uint32_t next_slot{};
+    uint32_t read_slot{};
+    uint32_t pending{};
+
+    bool async_enabled{};
+    bool worker_failed{};
+    bool stopping{};
+
+    std::mutex queue_mutex;
+    std::condition_variable queue_cv;
+    std::thread worker;
 
     const Instance& instance;
 
