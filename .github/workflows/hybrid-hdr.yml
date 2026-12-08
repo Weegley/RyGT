@@ -1,0 +1,43 @@
+name: Hybrid HDR diagnostic renderer
+on:
+  push:
+    branches: ['fix/hybrid-hdr']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  renderer:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch renderer submodules
+        shell: pwsh
+        run: |
+          git -c core.longpaths=true submodule update --init --recursive --jobs 4 -- renderer
+          if ($LASTEXITCODE) { throw 'Renderer submodules unavailable' }
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Compile renderer
+        shell: pwsh
+        working-directory: renderer
+        run: ./.github/scripts/compile-renderer.ps1
+      - name: Collect diagnostic renderer
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem renderer/Build/pr-compile -Recurse -Filter libSceVideoOut.prx -File)
+          if ($files.Count -ne 1) { throw 'Expected exactly one renderer output' }
+          New-Item -ItemType Directory -Force artifacts/hybrid-hdr | Out-Null
+          Copy-Item $files[0].FullName artifacts/hybrid-hdr/libSceVideoOut.prx
+          Get-FileHash artifacts/hybrid-hdr/libSceVideoOut.prx -Algorithm SHA256 | Format-List | Out-File artifacts/hybrid-hdr/SHA256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hybrid-hdr-renderer
+          path: artifacts/hybrid-hdr/
+          if-no-files-found: error
+          retention-days: 7
