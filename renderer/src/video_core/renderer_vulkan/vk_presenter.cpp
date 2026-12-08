@@ -69,6 +69,10 @@
 
 namespace Vulkan {
 
+#ifdef RYTY_GPU
+bool RytyGtsInRace();
+#endif
+
 bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
     return static_cast<bool>(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitDst);
@@ -1449,7 +1453,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     if (display && !display->upscaler.empty() && scene_sequence) {
         rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(scene_sequence - 1,
                                                                frame->framegen_scene, true);
-    } else if (display && scene_sequence && RytyFrameGen::Requested() &&
+    } else if (swapchain.IsHybridHDR() && RytyGtsInRace() &&
+               display && scene_sequence && RytyFrameGen::Requested() &&
                !rasterizer->GetTemporalDlss().Enabled()) {
         const bool copied =
             rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(
