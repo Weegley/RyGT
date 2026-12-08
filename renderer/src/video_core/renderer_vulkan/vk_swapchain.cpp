@@ -32,7 +32,19 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#endif
+
 namespace Vulkan {
+
+#ifdef _WIN32
+static void LogHybridHdrFormats2(
+    const Instance& instance,
+    vk::SurfaceKHR surface,
+    const Frontend::WindowSDL& window,
+    const char* stage);
+#endif
 
 // FIX-SGT-068: a presentation provider may impose a deadline on its internal image acquisition.
 static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
@@ -333,6 +345,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     }
     // FIX-SGT-296: the startup format was only checked against the surface at startup; pick a
     // new one if the surface no longer lists it.
+#ifdef _WIN32
+    LogHybridHdrFormats2(instance, surface, window, "create");
+#endif
     RefreshSurfaceFormat(false);
     SetSurfaceProperties();
 
@@ -708,6 +723,134 @@ static void LogHybridHdrOutputs(const Instance& instance) {
 }
 #endif
 
+#ifdef _WIN32
+static void LogHybridHdrFormats2(
+    const Instance& instance,
+    vk::SurfaceKHR surface,
+    const Frontend::WindowSDL& window,
+    const char* stage) {
+
+    const auto query2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormats2KHR>(
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(
+            static_cast<VkInstance>(instance.GetInstance()),
+            "vkGetPhysicalDeviceSurfaceFormats2KHR"));
+
+    const auto hwnd = static_cast<HWND>(
+        window.GetWindowInfo().render_surface);
+
+    LOG_INFO(Render_Vulkan,
+        "HYBRID-HDR2: stage={} visible={} query2={}",
+        stage, IsWindowVisible(hwnd) != FALSE, query2 != nullptr);
+
+    for (const auto& gpu : instance.GetPhysicalDevices()) {
+        const auto props = gpu.getProperties();
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-HDR2: GPU={} vendor={:04x} selected={}",
+            props.deviceName.data(), props.vendorID,
+            gpu == instance.GetPhysicalDevice());
+
+        const auto [result, formats] =
+            gpu.getSurfaceFormatsKHR(surface);
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-HDR2: legacy result={} count={}",
+            vk::to_string(result), formats.size());
+
+        if (result == vk::Result::eSuccess) {
+            for (const auto& f : formats) {
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-HDR2: legacy format={} colorspace={}",
+                    vk::to_string(f.format),
+                    vk::to_string(f.colorSpace));
+            }
+        }
+
+        if (!query2) continue;
+
+        const auto [er, extensions] =
+            gpu.enumerateDeviceExtensionProperties();
+
+        const bool fse = er == vk::Result::eSuccess &&
+            std::ranges::any_of(extensions, [](const auto& e) {
+                return std::strcmp(e.extensionName,
+                    VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;
+            });
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-HDR2: fullscreen exclusive extension={}", fse);
+
+        VkPhysicalDeviceSurfaceInfo2KHR info{};
+        info.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+        info.surface = static_cast<VkSurfaceKHR>(surface);
+
+        VkSurfaceFullScreenExclusiveWin32InfoEXT monitor{};
+        monitor.sType =
+            VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
+        monitor.hmonitor =
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+        VkSurfaceFullScreenExclusiveInfoEXT exclusive{};
+        exclusive.sType =
+            VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+
+        const auto probe = [&](const char* mode) {
+            uint32_t count = 0;
+            const auto r = query2(
+                static_cast<VkPhysicalDevice>(gpu),
+                &info, &count, nullptr);
+
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-HDR2: query2 mode={} result={} count={}",
+                mode, static_cast<int>(r), count);
+
+            if (r != VK_SUCCESS || count == 0) return;
+
+            std::vector<VkSurfaceFormat2KHR> values(count);
+
+            for (auto& v : values) {
+                v.sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+            }
+
+            const auto rr = query2(
+                static_cast<VkPhysicalDevice>(gpu),
+                &info, &count, values.data());
+
+            if (rr != VK_SUCCESS && rr != VK_INCOMPLETE) return;
+
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& f = values[i].surfaceFormat;
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-HDR2: query2 mode={} format={} colorspace={}",
+                    mode,
+                    vk::to_string(static_cast<vk::Format>(f.format)),
+                    vk::to_string(static_cast<vk::ColorSpaceKHR>(f.colorSpace)));
+            }
+        };
+
+        probe("default");
+
+        if (fse) {
+            info.pNext = &exclusive;
+
+            exclusive.fullScreenExclusive =
+                VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+            probe("disallowed");
+
+            exclusive.fullScreenExclusive =
+                VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+            probe("allowed");
+
+            exclusive.fullScreenExclusive =
+                VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
+            exclusive.pNext = &monitor;
+            probe("application-controlled");
+        }
+    }
+}
+#endif
+
 void Swapchain::FindPresentFormat() {
     const auto [formats_result, formats] =
         instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
@@ -722,6 +865,7 @@ void Swapchain::FindPresentFormat() {
     }
 #ifdef _WIN32
     LogHybridHdrOutputs(instance);
+    LogHybridHdrFormats2(instance, surface, window, "initial");
 #endif
 
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
