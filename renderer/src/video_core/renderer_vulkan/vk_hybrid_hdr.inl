@@ -362,17 +362,6 @@ public:
             return false;
         }
 
-        // Keep the source image alive until its copy completes.
-        const auto device =
-            static_cast<VkDevice>(instance.GetDevice());
-
-        auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
-
-        if (vk.vkWaitForFences(
-                device, 1, &slot.fence, VK_TRUE,
-                10000000000ULL) != VK_SUCCESS) {
-            return false;
-        }
 
         {
             std::lock_guard lock(queue_mutex);
@@ -445,6 +434,18 @@ private:
             source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             slot.shared_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &copy);
+
+        VkMemoryBarrier source_done{
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+
+        source_done.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        source_done.dstAccessMask =
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+
+        vk.vkCmdPipelineBarrier(slot.command,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0, 1, &source_done, 0, nullptr, 0, nullptr);
 
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
