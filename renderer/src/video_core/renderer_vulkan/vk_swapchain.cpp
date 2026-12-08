@@ -400,7 +400,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
                     true, std::memory_order_relaxed);
 
 #ifdef RYTY_GPU
-                framegen_deferred = false;
+                framegen_deferred =
+                    RytyFrameGen::Requested() &&
+                    Libraries::SystemService::IsSplashVisible();
+
+                if (RytyFrameGen::Requested() && !framegen_deferred) {
+                    const bool manual_ready =
+                        framegen.CreateManual(
+                            instance, extent, SURFACE_FORMAT_HDR.format);
+
+                    LOG_INFO(Render_Vulkan,
+                        "HYBRID-FG: manual initialization result={}",
+                        manual_ready);
+                }
 #endif
 
                 frame_index = 0;
@@ -1091,6 +1103,10 @@ void Swapchain::Destroy() {
 
 
 #ifdef RYTY_GPU
+    if (framegen.ManualActive()) {
+        framegen.Destroy();
+    }
+
     if (framegen.Active()) {
         framegen.Destroy(); // also destroys its swapchain
         swapchain = nullptr;

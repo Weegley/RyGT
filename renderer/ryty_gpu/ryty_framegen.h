@@ -57,6 +57,13 @@ public:
     /// Destroys the swapchain and both FidelityFX contexts (the device must be idle).
     void Destroy();
 
+    bool CreateManual(const Instance& instance,
+                      vk::Extent2D size, vk::Format output_format);
+
+    bool ManualActive() const {
+        return manual_mode && framegen_context != nullptr;
+    }
+
     bool Active() const {
         return swapchain_context != nullptr;
     }
@@ -93,6 +100,7 @@ private:
     std::chrono::steady_clock::time_point last_log{};
     vk::Extent2D display_size{};
     vk::Format format{};
+    bool manual_mode{};
     bool hdr_output{};
     u64 frame_id{};
     std::chrono::steady_clock::time_point last_prepare{};

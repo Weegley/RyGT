@@ -477,7 +477,81 @@ bool FrameGen::CreateSwapchain(const Instance& instance, const vk::SwapchainCrea
     return true;
 }
 
+bool FrameGen::CreateManual(const Instance& instance,
+                            vk::Extent2D size,
+                            vk::Format output_format) {
+    Destroy();
+
+    if (!Requested() || !Load()) {
+        return false;
+    }
+
+    device = instance.GetDevice();
+    allocator = instance.GetAllocator();
+
+    ffxCreateBackendVKDesc backend{};
+    backend.header.type =
+        FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    backend.vkDevice = static_cast<VkDevice>(device);
+    backend.vkPhysicalDevice =
+        static_cast<VkPhysicalDevice>(
+            instance.GetPhysicalDevice());
+    backend.vkDeviceProcAddr =
+        RytyFsr3::DeviceProcAddrShim();
+
+    ffxCreateContextDescFrameGeneration desc{};
+    desc.header.type =
+        FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+    desc.header.pNext = &backend.header;
+
+    desc.flags = FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+
+    desc.displaySize = {size.width, size.height};
+    desc.maxRenderSize = {size.width, size.height};
+    desc.backBufferFormat = ffxApiGetSurfaceFormatVK(
+        static_cast<VkFormat>(output_format));
+
+    ffxContext context{};
+
+    const auto result =
+        g_api.create_context(&context, &desc.header, nullptr);
+
+    if (result != FFX_API_RETURN_OK || !context) {
+        LOG_ERROR(Render_Vulkan,
+            "HYBRID-FG: manual context creation failed, code {}",
+            result);
+
+        return false;
+    }
+
+    framegen_context = context;
+    manual_mode = true;
+    hdr_output = true;
+    display_size = size;
+    format = output_format;
+    frame_id = 0;
+    last_prepare = {};
+
+    g_timing.Create(instance);
+
+    ffxQueryGetProviderVersion version{};
+    version.header.type =
+        FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+
+    g_api.query(
+        reinterpret_cast<ffxContext*>(&framegen_context),
+        &version.header);
+
+    LOG_INFO(Render_Vulkan,
+        "HYBRID-FG: manual context created, provider {}, {}x{} {}",
+        version.versionName ? version.versionName : "FSR",
+        size.width, size.height, vk::to_string(output_format));
+
+    return true;
+}
+
 void FrameGen::Destroy() {
+    manual_mode = false;
     g_shown_frames.store(0, std::memory_order_relaxed);
     ReportWorking(false);
     g_generation_window = {};
