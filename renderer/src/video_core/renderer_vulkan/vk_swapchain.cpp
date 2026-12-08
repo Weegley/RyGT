@@ -18,7 +18,7 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #endif
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -346,6 +346,8 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    LOG_INFO(Render_Vulkan, "HYBRID-HDR: creating swapchain format={} colorspace={} HDR={}",
+             vk::to_string(format.format), vk::to_string(format.colorSpace), needs_hdr);
     vk::SwapchainCreateInfoKHR swapchain_info = {
         .surface = surface,
         .minImageCount = image_count,
@@ -647,11 +649,80 @@ void Swapchain::RefreshSurfaceFormat(bool force) {
     }
 }
 
+#ifdef _WIN32
+// Diagnostic only: enumerate desktop outputs independently of the Vulkan render adapter.
+static void LogHybridHdrOutputs(const Instance& instance) {
+    const auto properties = instance.GetPhysicalDevice()
+        .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceIDProperties>();
+    const auto& ids = properties.get<vk::PhysicalDeviceIDProperties>();
+    const HMODULE module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        LOG_WARNING(Render_Vulkan, "HYBRID-HDR: cannot load system DXGI");
+        return;
+    }
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = reinterpret_cast<CreateFactory>(GetProcAddress(module, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        LOG_WARNING(Render_Vulkan, "HYBRID-HDR: cannot create DXGI factory");
+        FreeLibrary(module);
+        return;
+    }
+    for (UINT a = 0;; ++a) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(a, &adapter) != S_OK || !adapter) break;
+        DXGI_ADAPTER_DESC1 ad{};
+        if (SUCCEEDED(adapter->GetDesc1(&ad))) {
+            const bool match = ids.deviceLUIDValid &&
+                std::memcmp(&ad.AdapterLuid, ids.deviceLUID.data(), sizeof(LUID)) == 0;
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-HDR: DXGI adapter {} vendor={:04x} device={:04x} LUID={:08x}:{:08x} VulkanMatch={}",
+                a, ad.VendorId, ad.DeviceId, static_cast<u32>(ad.AdapterLuid.HighPart),
+                static_cast<u32>(ad.AdapterLuid.LowPart), match);
+        }
+        for (UINT o = 0;; ++o) {
+            IDXGIOutput* output = nullptr;
+            if (adapter->EnumOutputs(o, &output) != S_OK || !output) break;
+            IDXGIOutput6* output6 = nullptr;
+            if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6),
+                    reinterpret_cast<void**>(&output6))) && output6) {
+                DXGI_OUTPUT_DESC1 d{};
+                if (SUCCEEDED(output6->GetDesc1(&d))) {
+                    LOG_INFO(Render_Vulkan,
+                        "HYBRID-HDR: DXGI output {}:{} attached={} desktop=({},{})-({},{}) "
+                        "bits={} colorspace={} peak={} full={} min={}",
+                        a, o, d.AttachedToDesktop != FALSE, d.DesktopCoordinates.left,
+                        d.DesktopCoordinates.top, d.DesktopCoordinates.right,
+                        d.DesktopCoordinates.bottom, d.BitsPerColor, static_cast<int>(d.ColorSpace),
+                        d.MaxLuminance, d.MaxFullFrameLuminance, d.MinLuminance);
+                }
+                output6->Release();
+            }
+            output->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    FreeLibrary(module);
+}
+#endif
+
 void Swapchain::FindPresentFormat() {
     const auto [formats_result, formats] =
         instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface);
     ASSERT_MSG(formats_result == vk::Result::eSuccess, "Failed to query surface formats: {}",
                vk::to_string(formats_result));
+
+    LOG_INFO(Render_Vulkan, "HYBRID-HDR: surface formats count={} hdr_allowed={}",
+             formats.size(), EmulatorSettings.IsHdrAllowed());
+    for (const auto& f : formats) {
+        LOG_INFO(Render_Vulkan, "HYBRID-HDR: Vulkan format={} colorspace={}",
+                 vk::to_string(f.format), vk::to_string(f.colorSpace));
+    }
+#ifdef _WIN32
+    LogHybridHdrOutputs(instance);
+#endif
 
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
     // game output. Other variants as e.g. linear Rec.2020 will require additional color space
@@ -663,6 +734,7 @@ void Swapchain::FindPresentFormat() {
     // Also make sure that user allowed us to use HDR
     supports_hdr &= EmulatorSettings.IsHdrAllowed();
     g_swapchain_hdr10.store(supports_hdr, std::memory_order_relaxed); // FIX-SGT-134
+    LOG_INFO(Render_Vulkan, "HYBRID-HDR: supports_hdr={}", supports_hdr);
 
     // If there is a single undefined surface format, the device doesn't care, so we'll just use
     // RGBA sRGB.
