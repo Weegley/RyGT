@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include <memory>
 #include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -20,6 +21,7 @@ namespace Vulkan {
 
 class Instance;
 class Scheduler;
+class HybridHdrBackend;
 
 /// FIX-SGT-292: marks a driver call the present watchdog watches while it runs: one that does not
 /// return for 5 s makes the watchdog check the device, and a lost device ends the game. gpu_work:
@@ -110,6 +112,14 @@ public:
         return present_ready[image_index];
     }
 
+    bool IsHybridHDR() const {
+#ifdef _WIN32
+        return hybrid_hdr != nullptr;
+#else
+        return false;
+#endif
+    }
+
     bool HasHDR() const {
         return supports_hdr;
     }
@@ -128,6 +138,9 @@ public:
 #endif
     ) {
 #ifdef RYTY_GPU
+        if (IsHybridHDR()) {
+            return;
+        }
         framegen.Prepare(cmdbuf, swapchain, extent, needs_hdr, scene, fresh_frame, picture);
         RytyDlssG::Prepare(instance.GetDevice(), instance.GetAllocator(), cmdbuf, extent, scene);
 #endif
@@ -163,6 +176,10 @@ private:
     void RefreshSemaphores();
 
 private:
+#ifdef _WIN32
+    std::unique_ptr<HybridHdrBackend> hybrid_hdr;
+#endif
+
     const Instance& instance;
     const Frontend::WindowSDL& window;
     vk::SwapchainKHR swapchain{};

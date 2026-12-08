@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #endif
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -37,6 +38,10 @@
 #endif
 
 namespace Vulkan {
+
+static std::atomic<bool> g_swapchain_hdr10{};
+
+#include "video_core/renderer_vulkan/vk_hybrid_hdr.inl"
 
 #ifdef _WIN32
 static void LogHybridHdrFormats2(
@@ -338,6 +343,8 @@ void Swapchain::Create(u32 width_, u32 height_) {
     height = height_;
     needs_recreation = false;
 
+    const bool was_hybrid = IsHybridHDR();
+
     Destroy();
 
     if (surface_lost) {
@@ -348,8 +355,79 @@ void Swapchain::Create(u32 width_, u32 height_) {
 #ifdef _WIN32
     LogHybridHdrFormats2(instance, surface, window, "create");
 #endif
-    RefreshSurfaceFormat(false);
+    if (!was_hybrid) {
+        RefreshSurfaceFormat(false);
+    }
     SetSurfaceProperties();
+
+#ifdef _WIN32
+    const char* hybrid_env = std::getenv("RYGT_HYBRID_HDR");
+
+    if (hybrid_env && std::strcmp(hybrid_env, "1") == 0 &&
+        EmulatorSettings.IsHdrAllowed() &&
+        (was_hybrid || !supports_hdr)) {
+
+        const auto [er, extensions] =
+            instance.GetPhysicalDevice().enumerateDeviceExtensionProperties();
+
+        const auto has_extension = [&](const char* name) {
+            return er == vk::Result::eSuccess &&
+                std::ranges::any_of(extensions, [&](const auto& e) {
+                    return std::strcmp(e.extensionName.data(), name) == 0;
+                });
+        };
+
+        const bool compatible =
+            has_extension("VK_KHR_external_memory_win32") &&
+            has_extension("VK_KHR_win32_keyed_mutex");
+
+        if (compatible) {
+            auto candidate =
+                std::make_unique<HybridHdrBackend>(instance);
+
+            const auto hwnd =
+                static_cast<HWND>(window.GetWindowInfo().render_surface);
+
+            if (candidate->Create(hwnd, extent.width, extent.height) &&
+                candidate->CreateRenderImages(images)) {
+
+                hybrid_hdr = std::move(candidate);
+
+                supports_hdr = true;
+                needs_hdr = true;
+
+                g_swapchain_hdr10.store(
+                    true, std::memory_order_relaxed);
+
+#ifdef RYTY_GPU
+                framegen_deferred = false;
+#endif
+
+                frame_index = 0;
+                image_index = 0;
+
+                SetupImages();
+
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-HDR3: active, native Vulkan presentation bypassed");
+
+                return;
+            }
+        }
+
+        LOG_ERROR(Render_Vulkan,
+            "HYBRID-HDR3: initialization failed");
+
+        ASSERT_MSG(!was_hybrid,
+            "Failed to recreate hybrid HDR backend");
+
+        supports_hdr = false;
+        needs_hdr = false;
+
+        g_swapchain_hdr10.store(
+            false, std::memory_order_relaxed);
+    }
+#endif
 
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),
@@ -502,6 +580,13 @@ void Swapchain::RecreateSurface() {
 }
 
 bool Swapchain::AcquireNextImage() {
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        image_index = frame_index;
+        return !needs_recreation;
+    }
+#endif
+
     if (needs_recreation) {
         return false;
     }
@@ -548,6 +633,22 @@ bool Swapchain::AcquireNextImage() {
 }
 
 bool Swapchain::Present(u64 anti_lag_frame) {
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        const DeviceWaitWatch watched{"hybrid HDR present", false};
+
+        instance.AntiLagPresent(anti_lag_frame);
+
+        const bool result = hybrid_hdr->Present(
+            static_cast<VkImage>(images[image_index]));
+
+        frame_index = (frame_index + 1) % image_count;
+        needs_recreation = !result;
+
+        return result;
+    }
+#endif
+
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
@@ -595,7 +696,7 @@ bool Swapchain::Present(u64 anti_lag_frame) {
 
 // FIX-SGT-134: whether the output can be HDR10 (the display offers it and the launcher's HDR box
 // is ticked), for the splash precompile's start gate, decided before the presenter is published.
-static std::atomic<bool> g_swapchain_hdr10{};
+
 
 bool SwapchainOffersHdr10() {
     return g_swapchain_hdr10.load(std::memory_order_relaxed);
@@ -981,6 +1082,14 @@ void Swapchain::Destroy() {
     }
     images_view.clear();
 
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        hybrid_hdr.reset();
+        images.clear();
+    }
+#endif
+
+
 #ifdef RYTY_GPU
     if (framegen.Active()) {
         framegen.Destroy(); // also destroys its swapchain
@@ -1030,6 +1139,8 @@ void Swapchain::RefreshSemaphores() {
 
 void Swapchain::SetupImages() {
     vk::Device device = instance.GetDevice();
+
+    if (!IsHybridHDR()) {
 #ifdef RYTY_GPU
     if (framegen.Active()) {
         const auto images_result = framegen.GetImages(device, swapchain, images);
@@ -1043,6 +1154,8 @@ void Swapchain::SetupImages() {
                    vk::to_string(images_result));
         images = std::move(imgs);
     }
+    }
+
     image_count = static_cast<u32>(images.size());
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {

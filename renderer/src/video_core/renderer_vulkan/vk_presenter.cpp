@@ -2303,9 +2303,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                                                     : vk::ImageLayout::eColorAttachmentOptimal;
         const vk::ImageMemoryBarrier post_barrier{
             .srcAccessMask = post_src_access_mask,
-            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = swapchain.IsHybridHDR()
+                ? vk::AccessFlagBits::eTransferRead
+                : vk::AccessFlagBits::eNone,
             .oldLayout = post_old_layout,
-            .newLayout = vk::ImageLayout::ePresentSrcKHR,
+            .newLayout = swapchain.IsHybridHDR()
+                ? vk::ImageLayout::eTransferSrcOptimal
+                : vk::ImageLayout::ePresentSrcKHR,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = swapchain_image,
@@ -2380,11 +2384,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     }
     steps.Lap(3);
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    if (!swapchain.IsHybridHDR()) {
+        info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    }
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
-    info.AddSignal(swapchain.GetPresentReadySemaphore());
+    if (!swapchain.IsHybridHDR()) {
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+    }
     info.AddSignal(frame->present_done);
-    scheduler.Flush(info);
+    const u64 present_tick = scheduler.Flush(info);
+
+    if (swapchain.IsHybridHDR()) {
+        scheduler.WaitSubmitted(present_tick);
+    }
     steps.Lap(4);
 
     // Present to swapchain.

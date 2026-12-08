@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 
 #include <array>
 #include <boost/container/static_vector.hpp>
@@ -452,6 +453,20 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "Extension {} unavailable.", extension);
         return false;
     };
+
+#ifdef _WIN32
+    if (const char* hybrid_hdr = std::getenv("RYGT_HYBRID_HDR");
+        hybrid_hdr && std::strcmp(hybrid_hdr, "1") == 0) {
+        const bool shared_memory =
+            add_extension("VK_KHR_external_memory_win32");
+        const bool keyed_mutex =
+            add_extension("VK_KHR_win32_keyed_mutex");
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-HDR3: external memory={} keyed mutex={}",
+            shared_memory, keyed_mutex);
+    }
+#endif
 
     // Required
     ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
