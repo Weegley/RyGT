@@ -1437,9 +1437,29 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq);
     const auto display = native.FindDisplay(desc.info, view_format, {frame->width, frame->height});
     const auto scene_sequence = g_prepared_frames.load(std::memory_order_relaxed);
-    if (display && !display->upscaler.empty() && scene_sequence)
+    if (display && !display->upscaler.empty() && scene_sequence) {
         rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(scene_sequence - 1,
                                                                frame->framegen_scene, true);
+    } else if (display && scene_sequence && RytyFrameGen::Requested() &&
+               !rasterizer->GetTemporalDlss().Enabled()) {
+        const bool copied =
+            rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(
+                scene_sequence - 1, frame->framegen_scene, false);
+
+        static u64 attempts{};
+        static u64 accepted{};
+        ++attempts;
+        if (copied) ++accepted;
+
+        if (attempts <= 10 || attempts % 600 == 0) {
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-SNAPSHOT: attempts={} accepted={} sequence={} copied={}",
+                attempts, accepted, scene_sequence - 1, copied);
+        }
+
+        // Diagnostic stage: do not feed the new inputs to FG yet.
+        frame->framegen_scene.inputs.valid = false;
+    }
     if (!display) {
         return PrepareBlankFrame(false, frame);
     }

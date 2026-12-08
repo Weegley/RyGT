@@ -287,7 +287,87 @@ bool GtsDlssPass::fixMotion(GtsSceneImage source, float unit_x, float unit_y) {
 
 bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDepth,
                          GtsSceneImage sourceMotion, GtsSceneImage resolved,
-                         const std::array<float, 28>& constants) {
+                         const std::array<float, 28>& constants,
+                         bool fg_only) {
+    if (fg_only) {
+        if (Enabled() || failed || scheduler.ThreadRing() ||
+            sceneFrame == frame || !RytyFrameGen::Requested())
+            return false;
+
+        const auto input = Size(color);
+        if (!input.width || !input.height) return false;
+
+        if (input != renderSize ||
+            depth.format != sourceDepth.info.pixel_format ||
+            motion.format != sourceMotion.info.pixel_format) {
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+            scheduler.Finish();
+
+            renderSize = input;
+            create(depth, sourceDepth.info.pixel_format,
+                   input, sourceDepth.aspect_mask);
+            create(motion, sourceMotion.info.pixel_format, input);
+            create(fsrDepth, vk::Format::eR32Sfloat, input);
+
+            depthCopy = std::make_unique<VideoCore::UniqueBuffer>(
+                instance.GetDevice(), instance.GetAllocator());
+
+            vk::BufferCreateInfo bufferInfo{
+                .size = vk::DeviceSize{input.width} * input.height * 4,
+                .usage = vk::BufferUsageFlagBits::eTransferSrc |
+                         vk::BufferUsageFlagBits::eTransferDst};
+
+            depthCopy->Create(bufferInfo,
+                VideoCore::MemoryType::DeviceLocal, nullptr);
+
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-CAPTURE: allocated {}x{} scene buffers",
+                input.width, input.height);
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (lastScene.time_since_epoch().count()) {
+            frameTimeMs = std::clamp(
+                std::chrono::duration<float, std::milli>(
+                    now - lastScene).count(), 0.01f, 1000.f);
+        }
+        lastScene = now;
+
+        sceneFrame = frame;
+        sceneUid = resolved.image_uid;
+        outputFrame = ~u64{};
+        displayUid = 0;
+
+        jitterX = -constants[20] * constants[14];
+        jitterY = -constants[21] * constants[15];
+        motionScaleX = -constants[14];
+        motionScaleY = -constants[15];
+
+        if (sourceDepth.info.props.is_depth) {
+            copyInput(sourceDepth, depth);
+            copyDepthForFsr();
+        } else {
+            copyInput(sourceDepth, fsrDepth);
+        }
+
+        motionFixed = SceneMotionFixOn() &&
+            fixMotion(sourceMotion, constants[20], constants[21]);
+
+        if (!motionFixed)
+            copyInput(sourceMotion, motion);
+
+        static u64 captured{};
+        if (++captured <= 10 || captured % 600 == 0) {
+            LOG_INFO(Render_Vulkan,
+                "HYBRID-FG-CAPTURE: count={} frame={} size={}x{} motion_fixed={} delta_ms={}",
+                captured, frame, input.width, input.height,
+                motionFixed, frameTimeMs);
+        }
+
+        return true;
+    }
+
     if (!Enabled() || failed || !supportedDisplay || requestedSize.width == 0 ||
         scheduler.ThreadRing() || sceneFrame == frame) return false;
     const auto input = Size(color);

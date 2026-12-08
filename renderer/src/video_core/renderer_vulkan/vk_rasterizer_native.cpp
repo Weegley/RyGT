@@ -302,12 +302,14 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         }
     }
 
-    if (!original_capture) return;
+    if (!original_capture &&
+        (!fg_probe || r.temporalDlss.Enabled())) return;
 
     Splice();
     const auto captured_frame = g_prepared_frames.load(std::memory_order_relaxed);
     const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
-        TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved), constants);
+        TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved),
+        constants, !original_capture);
 #if !defined(NDEBUG)
     static u32 captured_logged{};
     if (captured_logged++ < 12)
