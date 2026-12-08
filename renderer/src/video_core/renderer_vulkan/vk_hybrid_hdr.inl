@@ -533,6 +533,33 @@ private:
             return false;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+
+        if (last_present.time_since_epoch().count()) {
+            const double ms =
+                std::chrono::duration<double, std::milli>(
+                    now - last_present).count();
+
+            pacing_sum += ms;
+            pacing_min = std::min(pacing_min, ms);
+            pacing_max = std::max(pacing_max, ms);
+
+            if (++pacing_count == 600) {
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-PACING: FPS={:.1f} avg={:.3f}ms min={:.3f}ms max={:.3f}ms",
+                    1000.0 * pacing_count / pacing_sum,
+                    pacing_sum / pacing_count,
+                    pacing_min, pacing_max);
+
+                pacing_count = 0;
+                pacing_sum = 0;
+                pacing_min = 1e9;
+                pacing_max = 0;
+            }
+        }
+
+        last_present = now;
+
         if (++frames == 1 || frames % 600 == 0) {
             LOG_INFO(Render_Vulkan,
                 "HYBRID-HDR3: presented {} HDR frames", frames);
@@ -816,6 +843,12 @@ private:
     uint32_t frame_width{};
     uint32_t frame_height{};
     uint64_t frames{};
+
+    std::chrono::steady_clock::time_point last_present{};
+    uint32_t pacing_count{};
+    double pacing_sum{};
+    double pacing_min{1e9};
+    double pacing_max{};
 };
 
 #endif
