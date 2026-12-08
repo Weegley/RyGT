@@ -146,6 +146,7 @@ public:
             D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
             D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
+        for (auto& slot : slots) {
         if (FAILED(d3d->CreateTexture2D(
                 &td, nullptr, slot.texture.GetAddressOf()))) {
             return false;
@@ -169,12 +170,14 @@ public:
         }
 
         const bool imported =
-            ImportTexture(device, gpu, handle, width, height);
+            ImportTexture(slot, device, gpu, handle, width, height);
 
         CloseHandle(handle);
 
         if (!imported) {
             return false;
+        }
+
         }
 
         VkCommandPoolCreateInfo pool_info{
@@ -191,6 +194,7 @@ public:
             return false;
         }
 
+        for (auto& slot : slots) {
         VkCommandBufferAllocateInfo cmd_info{
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 
@@ -211,12 +215,14 @@ public:
             return false;
         }
 
+        }
+
         frame_width = width;
         frame_height = height;
 
         LOG_INFO(Render_Vulkan,
-            "HYBRID-HDR3: DXGI HDR10 backend created {}x{}",
-            width, height);
+            "HYBRID-HDR3: DXGI HDR10 backend created {}x{}, {} slots",
+            width, height, slot_count);
 
         return true;
     }
@@ -307,6 +313,7 @@ public:
     }
 
     bool Present(VkImage source) {
+        auto& slot = slots[next_slot];
         auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
 
         const auto device =
@@ -437,6 +444,8 @@ public:
             return false;
         }
 
+        next_slot = (next_slot + 1) % slot_count;
+
         if (++frames == 1 || frames % 600 == 0) {
             LOG_INFO(Render_Vulkan,
                 "HYBRID-HDR3: presented {} HDR frames", frames);
@@ -446,7 +455,10 @@ public:
     }
 
 private:
-    bool ImportTexture(VkDevice device, VkPhysicalDevice gpu,
+    struct PresentSlot;
+
+    bool ImportTexture(PresentSlot& slot,
+                       VkDevice device, VkPhysicalDevice gpu,
                        HANDLE handle, uint32_t width,
                        uint32_t height) {
         auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
@@ -569,8 +581,10 @@ private:
         const auto device =
             static_cast<VkDevice>(instance.GetDevice());
 
-        if (slot.fence) {
-            vk.vkDestroyFence(device, slot.fence, nullptr);
+        for (auto& slot : slots) {
+            if (slot.fence) {
+                vk.vkDestroyFence(device, slot.fence, nullptr);
+            }
         }
 
         if (pool) {
@@ -585,12 +599,14 @@ private:
             vk.vkFreeMemory(device, memory, nullptr);
         }
 
-        if (slot.shared_image) {
-            vk.vkDestroyImage(device, slot.shared_image, nullptr);
-        }
+        for (auto& slot : slots) {
+            if (slot.shared_image) {
+                vk.vkDestroyImage(device, slot.shared_image, nullptr);
+            }
 
-        if (slot.shared_memory) {
-            vk.vkFreeMemory(device, slot.shared_memory, nullptr);
+            if (slot.shared_memory) {
+                vk.vkFreeMemory(device, slot.shared_memory, nullptr);
+            }
         }
 
         if (context) {
@@ -598,8 +614,10 @@ private:
             context->Flush();
         }
 
-        slot.mutex.Reset();
-        slot.texture.Reset();
+        for (auto& slot : slots) {
+            slot.mutex.Reset();
+            slot.texture.Reset();
+        }
         swapchain.Reset();
 
         if (context) {
@@ -623,7 +641,9 @@ private:
         VkFence fence{};
     };
 
-    PresentSlot slot{};
+    static constexpr uint32_t slot_count = 3;
+    std::array<PresentSlot, slot_count> slots{};
+    uint32_t next_slot{};
 
     const Instance& instance;
 
