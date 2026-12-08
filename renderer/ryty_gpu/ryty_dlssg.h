@@ -67,6 +67,9 @@ bool Upscale(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
 void PresentStart();
 void PresentEnd();
 
+bool HybridPresentStart(vk::Queue queue);
+void HybridPresentEnd();
+
 /// Releases the images (the device must be idle).
 void Shutdown();
 

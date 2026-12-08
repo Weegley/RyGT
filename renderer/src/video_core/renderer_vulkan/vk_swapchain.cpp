@@ -664,8 +664,20 @@ bool Swapchain::Present(u64 anti_lag_frame) {
         }
 #endif
 
+#ifdef RYTY_GPU
+        const bool sl_present_started =
+            RytyDlssG::HybridPresentStart(
+                instance.GetPresentQueue());
+#endif
+
         const bool result = hybrid_hdr->Present(
             static_cast<VkImage>(images[image_index]));
+
+#ifdef RYTY_GPU
+        if (sl_present_started) {
+            RytyDlssG::HybridPresentEnd();
+        }
+#endif
 
         frame_index = (frame_index + 1) % image_count;
         needs_recreation = !result;

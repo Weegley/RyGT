@@ -1475,6 +1475,101 @@ void PresentEnd() {
     }
 }
 
+namespace {
+
+using HybridGetPluginFunction =
+    void* (*)(const char*);
+
+using HybridVkPresentHook =
+    VkResult (*)(VkQueue, const VkPresentInfoKHR*, bool&);
+
+using HybridVkAfterPresentHook =
+    VkResult (*)();
+
+HybridVkPresentHook hybrid_vk_present{};
+HybridVkAfterPresentHook hybrid_vk_after_present{};
+
+}
+
+bool HybridPresentStart(vk::Queue queue) {
+    const char* enabled =
+        std::getenv("RYGT_HYBRID_SL_PRESENT");
+
+    if (!enabled || enabled[0] != '1' ||
+        !Active() || !UpscaleRequested() || Requested()) {
+        return false;
+    }
+
+    std::scoped_lock lock{g_sl.mutex};
+
+    if (!hybrid_vk_present || !hybrid_vk_after_present) {
+        const auto module =
+            GetModuleHandleW(L"sl.common.dll");
+
+        if (!module) {
+            return false;
+        }
+
+        const auto get =
+            reinterpret_cast<HybridGetPluginFunction>(
+                GetProcAddress(module, "slGetPluginFunction"));
+
+        if (!get) {
+            return false;
+        }
+
+        hybrid_vk_present =
+            reinterpret_cast<HybridVkPresentHook>(
+                get("slHookVkPresent"));
+
+        hybrid_vk_after_present =
+            reinterpret_cast<HybridVkAfterPresentHook>(
+                get("slHookVkAfterPresent"));
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: common hooks resolved: before={} after={}",
+            hybrid_vk_present != nullptr,
+            hybrid_vk_after_present != nullptr);
+
+        if (!hybrid_vk_present || !hybrid_vk_after_present) {
+            return false;
+        }
+    }
+
+    bool skip = false;
+
+    const auto result = hybrid_vk_present(
+        static_cast<VkQueue>(queue), nullptr, skip);
+
+    static u64 calls{};
+
+    if (++calls <= 3 || calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: before present frame={} result={} skip={}",
+            calls, static_cast<int>(result), skip);
+    }
+
+    return result == VK_SUCCESS;
+}
+
+void HybridPresentEnd() {
+    std::scoped_lock lock{g_sl.mutex};
+
+    if (!hybrid_vk_after_present) {
+        return;
+    }
+
+    const auto result = hybrid_vk_after_present();
+
+    static u64 calls{};
+
+    if (++calls <= 3 || calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-SL: after present frame={} result={}",
+            calls, static_cast<int>(result));
+    }
+}
+
 void Shutdown() {
     std::scoped_lock lock{g_sl.mutex};
     RytyFrameGen::ReportWorking(false);
