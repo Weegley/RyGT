@@ -147,14 +147,14 @@ public:
             D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
         if (FAILED(d3d->CreateTexture2D(
-                &td, nullptr, texture.GetAddressOf()))) {
+                &td, nullptr, slot.texture.GetAddressOf()))) {
             return false;
         }
 
         Microsoft::WRL::ComPtr<IDXGIResource1> resource;
 
-        if (FAILED(texture.As(&resource)) ||
-            FAILED(texture.As(&mutex))) {
+        if (FAILED(slot.texture.As(&resource)) ||
+            FAILED(slot.texture.As(&slot.mutex))) {
             return false;
         }
 
@@ -199,7 +199,7 @@ public:
         cmd_info.commandBufferCount = 1;
 
         if (vk.vkAllocateCommandBuffers(
-                device, &cmd_info, &command) != VK_SUCCESS) {
+                device, &cmd_info, &slot.command) != VK_SUCCESS) {
             return false;
         }
 
@@ -207,7 +207,7 @@ public:
             VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 
         if (vk.vkCreateFence(
-                device, &fence_info, nullptr, &fence) != VK_SUCCESS) {
+                device, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
             return false;
         }
 
@@ -318,8 +318,8 @@ public:
         const uint32_t family =
             instance.GetGraphicsQueueFamilyIndex();
 
-        if (vk.vkResetCommandBuffer(command, 0) != VK_SUCCESS ||
-            vk.vkResetFences(device, 1, &fence) != VK_SUCCESS) {
+        if (vk.vkResetCommandBuffer(slot.command, 0) != VK_SUCCESS ||
+            vk.vkResetFences(device, 1, &slot.fence) != VK_SUCCESS) {
             return false;
         }
 
@@ -328,7 +328,7 @@ public:
 
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-        if (vk.vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) {
+        if (vk.vkBeginCommandBuffer(slot.command, &begin) != VK_SUCCESS) {
             return false;
         }
 
@@ -340,11 +340,11 @@ public:
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
         barrier.dstQueueFamilyIndex = family;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.image = shared_image;
+        barrier.image = slot.shared_image;
         barrier.subresourceRange = {
             VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-        vk.vkCmdPipelineBarrier(command,
+        vk.vkCmdPipelineBarrier(slot.command,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
@@ -355,9 +355,9 @@ public:
         copy.dstSubresource = copy.srcSubresource;
         copy.extent = {frame_width, frame_height, 1};
 
-        vk.vkCmdCopyImage(command,
+        vk.vkCmdCopyImage(slot.command,
             source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            shared_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            slot.shared_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &copy);
 
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -367,12 +367,12 @@ public:
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = 0;
 
-        vk.vkCmdPipelineBarrier(command,
+        vk.vkCmdPipelineBarrier(slot.command,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-        if (vk.vkEndCommandBuffer(command) != VK_SUCCESS) {
+        if (vk.vkEndCommandBuffer(slot.command) != VK_SUCCESS) {
             return false;
         }
 
@@ -384,31 +384,31 @@ public:
             VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR};
 
         keys.acquireCount = 1;
-        keys.pAcquireSyncs = &shared_memory;
+        keys.pAcquireSyncs = &slot.shared_memory;
         keys.pAcquireKeys = &acquire_key;
         keys.pAcquireTimeouts = &timeout;
         keys.releaseCount = 1;
-        keys.pReleaseSyncs = &shared_memory;
+        keys.pReleaseSyncs = &slot.shared_memory;
         keys.pReleaseKeys = &release_key;
 
         VkSubmitInfo submit{
             VK_STRUCTURE_TYPE_SUBMIT_INFO, &keys};
 
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &command;
+        submit.pCommandBuffers = &slot.command;
 
         if (vk.vkQueueSubmit(
-                queue, 1, &submit, fence) != VK_SUCCESS) {
+                queue, 1, &submit, slot.fence) != VK_SUCCESS) {
             return false;
         }
 
         if (vk.vkWaitForFences(
-                device, 1, &fence, VK_TRUE,
+                device, 1, &slot.fence, VK_TRUE,
                 10000000000ULL) != VK_SUCCESS) {
             return false;
         }
 
-        if (mutex->AcquireSync(1, 5000) != S_OK) {
+        if (slot.mutex->AcquireSync(1, 5000) != S_OK) {
             return false;
         }
 
@@ -418,11 +418,11 @@ public:
             0, IID_PPV_ARGS(back.GetAddressOf()));
 
         if (SUCCEEDED(result)) {
-            context->CopyResource(back.Get(), texture.Get());
+            context->CopyResource(back.Get(), slot.texture.Get());
             context->Flush();
         }
 
-        const HRESULT released = mutex->ReleaseSync(0);
+        const HRESULT released = slot.mutex->ReleaseSync(0);
 
         if (FAILED(result) || released != S_OK) {
             return false;
@@ -509,12 +509,12 @@ private:
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
         if (vk.vkCreateImage(
-                device, &info, nullptr, &shared_image) != VK_SUCCESS) {
+                device, &info, nullptr, &slot.shared_image) != VK_SUCCESS) {
             return false;
         }
 
         VkMemoryRequirements req{};
-        vk.vkGetImageMemoryRequirements(device, shared_image, &req);
+        vk.vkGetImageMemoryRequirements(device, slot.shared_image, &req);
 
         VkMemoryWin32HandlePropertiesKHR hp{
             VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
@@ -539,7 +539,7 @@ private:
         VkMemoryDedicatedAllocateInfo dedicated{
             VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
 
-        dedicated.image = shared_image;
+        dedicated.image = slot.shared_image;
 
         VkImportMemoryWin32HandleInfoKHR import{
             VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
@@ -555,12 +555,12 @@ private:
         allocation.memoryTypeIndex = index;
 
         if (vk.vkAllocateMemory(device, &allocation,
-                nullptr, &shared_memory) != VK_SUCCESS) {
+                nullptr, &slot.shared_memory) != VK_SUCCESS) {
             return false;
         }
 
         return vk.vkBindImageMemory(
-            device, shared_image, shared_memory, 0) == VK_SUCCESS;
+            device, slot.shared_image, slot.shared_memory, 0) == VK_SUCCESS;
     }
 
     void Destroy() {
@@ -569,8 +569,8 @@ private:
         const auto device =
             static_cast<VkDevice>(instance.GetDevice());
 
-        if (fence) {
-            vk.vkDestroyFence(device, fence, nullptr);
+        if (slot.fence) {
+            vk.vkDestroyFence(device, slot.fence, nullptr);
         }
 
         if (pool) {
@@ -585,12 +585,12 @@ private:
             vk.vkFreeMemory(device, memory, nullptr);
         }
 
-        if (shared_image) {
-            vk.vkDestroyImage(device, shared_image, nullptr);
+        if (slot.shared_image) {
+            vk.vkDestroyImage(device, slot.shared_image, nullptr);
         }
 
-        if (shared_memory) {
-            vk.vkFreeMemory(device, shared_memory, nullptr);
+        if (slot.shared_memory) {
+            vk.vkFreeMemory(device, slot.shared_memory, nullptr);
         }
 
         if (context) {
@@ -598,8 +598,8 @@ private:
             context->Flush();
         }
 
-        mutex.Reset();
-        texture.Reset();
+        slot.mutex.Reset();
+        slot.texture.Reset();
         swapchain.Reset();
 
         if (context) {
@@ -613,6 +613,18 @@ private:
         if (dxgi_module) FreeLibrary(dxgi_module);
     }
 
+    struct PresentSlot {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+
+        VkImage shared_image{};
+        VkDeviceMemory shared_memory{};
+        VkCommandBuffer command{};
+        VkFence fence{};
+    };
+
+    PresentSlot slot{};
+
     const Instance& instance;
 
     HMODULE dxgi_module{};
@@ -622,17 +634,12 @@ private:
     ContextPtr context;
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+
 
     std::vector<VkImage> render_images;
     std::vector<VkDeviceMemory> render_memory;
 
-    VkImage shared_image{};
-    VkDeviceMemory shared_memory{};
     VkCommandPool pool{};
-    VkCommandBuffer command{};
-    VkFence fence{};
 
     uint32_t frame_width{};
     uint32_t frame_height{};
