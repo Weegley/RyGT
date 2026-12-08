@@ -101,6 +101,17 @@ public:
         sd.Scaling = DXGI_SCALING_STRETCH;
         sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
+        const char* pacing_setting =
+            std::getenv("RYGT_HYBRID_HDR_PACING");
+
+        const bool pacing_enabled =
+            pacing_setting && pacing_setting[0] == '1';
+
+        if (pacing_enabled) {
+            sd.Flags |=
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        }
+
         Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
 
         if (FAILED(factory->CreateSwapChainForHwnd(
@@ -114,6 +125,23 @@ public:
         if (FAILED(chain.As(&swapchain))) {
             return false;
         }
+
+        if (pacing_enabled) {
+            if (FAILED(swapchain->SetMaximumFrameLatency(1))) {
+                return false;
+            }
+
+            latency_event =
+                swapchain->GetFrameLatencyWaitableObject();
+
+            if (!latency_event) {
+                return false;
+            }
+        }
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-PACING: DXGI waitable object enabled={}",
+            latency_event != nullptr);
 
         constexpr auto color =
             DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -508,6 +536,13 @@ private:
             return false;
         }
 
+        if (latency_event &&
+            WaitForSingleObject(latency_event, 5000) != WAIT_OBJECT_0) {
+            LOG_ERROR(Render_Vulkan,
+                "HYBRID-PACING: DXGI latency wait failed");
+            return false;
+        }
+
         if (slot.mutex->AcquireSync(1, 5000) != S_OK) {
             return false;
         }
@@ -813,6 +848,11 @@ private:
             slot.mutex.Reset();
             slot.texture.Reset();
         }
+        if (latency_event) {
+            CloseHandle(latency_event);
+            latency_event = nullptr;
+        }
+
         swapchain.Reset();
 
         if (context) {
@@ -852,6 +892,8 @@ private:
     std::thread worker;
 
     const Instance& instance;
+
+    HANDLE latency_event{};
 
     HMODULE dxgi_module{};
     HMODULE d3d_module{};
