@@ -531,9 +531,16 @@ private:
         VkPipelineStageFlags wait_stage =
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
+        VkTimelineSemaphoreSubmitInfo timeline{
+            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+
         if (separate_queue) {
+            VkSemaphoreTypeCreateInfo type{
+                VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+
             VkSemaphoreCreateInfo si{
-                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
 
             if (!slot.copy_ready &&
                 vk.vkCreateSemaphore(device, &si, nullptr,
@@ -547,8 +554,21 @@ private:
                 return false;
             }
 
+            ++slot.copy_value;
+
+            timeline.waitSemaphoreValueCount = 1;
+            timeline.pWaitSemaphoreValues = &slot.copy_value;
+            timeline.signalSemaphoreValueCount = 1;
+            timeline.pSignalSemaphoreValues = &slot.copy_value;
+            keys.pNext = &timeline;
+
+            VkTimelineSemaphoreSubmitInfo ready_value{
+                VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            ready_value.signalSemaphoreValueCount = 1;
+            ready_value.pSignalSemaphoreValues = &slot.copy_value;
+
             VkSubmitInfo ready{
-                VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                VK_STRUCTURE_TYPE_SUBMIT_INFO, &ready_value};
 
             ready.signalSemaphoreCount = 1;
             ready.pSignalSemaphores = &slot.copy_ready;
@@ -571,8 +591,13 @@ private:
         }
 
         if (separate_queue) {
+            VkTimelineSemaphoreSubmitInfo done_value{
+                VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            done_value.waitSemaphoreValueCount = 1;
+            done_value.pWaitSemaphoreValues = &slot.copy_value;
+
             VkSubmitInfo done{
-                VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                VK_STRUCTURE_TYPE_SUBMIT_INFO, &done_value};
 
             done.waitSemaphoreCount = 1;
             done.pWaitSemaphores = &slot.copy_done;
@@ -587,7 +612,7 @@ private:
             if (!logged) {
                 logged = true;
                 LOG_INFO(Render_Vulkan,
-                    "HYBRID-QUEUE: GPU semaphore synchronization active");
+                    "HYBRID-QUEUE: timeline semaphore synchronization active");
             }
         }
 
@@ -952,6 +977,7 @@ private:
         VkFence fence{};
         VkSemaphore copy_ready{};
         VkSemaphore copy_done{};
+        uint64_t copy_value{};
         bool generated{};
     };
 
