@@ -1138,6 +1138,15 @@ bool Instance::CreateDevice() {
 #endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
+
+    for (u32 i = 0; i < family_properties.size(); ++i) {
+        const auto& family = family_properties[i];
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-QUEUES: family={} count={} flags={}",
+            i, family.queueCount,
+            vk::to_string(family.queueFlags));
+    }
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
         return false;
