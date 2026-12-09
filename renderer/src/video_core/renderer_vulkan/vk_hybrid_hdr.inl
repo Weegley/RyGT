@@ -252,7 +252,7 @@ public:
             std::getenv("RYGT_HYBRID_HDR_ASYNC");
 
         async_enabled =
-            async_setting && async_setting[0] == '1';
+            !async_setting || async_setting[0] != '0';
 
         if (async_enabled) {
             worker = std::thread([this] {
