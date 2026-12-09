@@ -354,7 +354,10 @@ void Swapchain::Create(u32 width_, u32 height_) {
     // FIX-SGT-296: the startup format was only checked against the surface at startup; pick a
     // new one if the surface no longer lists it.
 #ifdef _WIN32
-    LogHybridHdrFormats2(instance, surface, window, "create");
+    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
+        diag && diag[0] == '1') {
+        LogHybridHdrFormats2(instance, surface, window, "create");
+    }
 #endif
     if (!was_hybrid) {
         RefreshSurfaceFormat(false);
@@ -1009,8 +1012,14 @@ void Swapchain::FindPresentFormat() {
                  vk::to_string(f.format), vk::to_string(f.colorSpace));
     }
 #ifdef _WIN32
-    LogHybridHdrOutputs(instance);
-    LogHybridHdrFormats2(instance, surface, window, "initial");
+    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
+        diag && diag[0] == '1') {
+        LogHybridHdrOutputs(instance);
+    }
+    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
+        diag && diag[0] == '1') {
+        LogHybridHdrFormats2(instance, surface, window, "initial");
+    }
 #endif
 
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
