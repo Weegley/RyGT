@@ -215,6 +215,8 @@ GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {
 }
 static bool IsPrimaryDisplayExtent(vk::Extent2D extent);
 
+bool IsHybridHdrBackendActive();
+
 void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Targets& targets,
                                      const DrawBindings& bindings) {
     const bool gt7 = Common::IsGt7();
@@ -222,7 +224,8 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         (!gt7 || RytyUpscale::GuestOutputDlss()) &&
         r.temporalDlss.Enabled();
 
-    const bool fg_probe = gt7 && RytyFrameGen::Requested();
+    const bool fg_probe =
+        gt7 && IsHybridHdrBackendActive() && RytyFrameGen::Requested();
 
     if (!original_capture && !fg_probe) return;
 
@@ -1089,7 +1092,7 @@ static bool IsPrimaryDisplayExtent(vk::Extent2D extent) {
            g_display_slots[0].extent == extent;
 }
 
-bool IsHybridHdrBackendActive();
+
 
 static bool HybridFgHudSplitRequested() {
 
