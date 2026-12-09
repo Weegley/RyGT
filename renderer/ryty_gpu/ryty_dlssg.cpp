@@ -1495,7 +1495,7 @@ bool HybridPresentStart(vk::Queue queue) {
     const char* enabled =
         std::getenv("RYGT_HYBRID_SL_PRESENT");
 
-    if (!enabled || enabled[0] != '1' ||
+    if ((enabled && enabled[0] == '0') ||
         !Active() || !UpscaleRequested() || Requested()) {
         return false;
     }
