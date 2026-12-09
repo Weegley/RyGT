@@ -528,10 +528,41 @@ private:
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &slot.command;
 
+        VkPipelineStageFlags wait_stage =
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
         if (separate_queue) {
-            if (vk.vkQueueWaitIdle(graphics_queue) != VK_SUCCESS) {
+            VkSemaphoreCreateInfo si{
+                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+
+            if (!slot.copy_ready &&
+                vk.vkCreateSemaphore(device, &si, nullptr,
+                    &slot.copy_ready) != VK_SUCCESS) {
                 return false;
             }
+
+            if (!slot.copy_done &&
+                vk.vkCreateSemaphore(device, &si, nullptr,
+                    &slot.copy_done) != VK_SUCCESS) {
+                return false;
+            }
+
+            VkSubmitInfo ready{
+                VK_STRUCTURE_TYPE_SUBMIT_INFO};
+
+            ready.signalSemaphoreCount = 1;
+            ready.pSignalSemaphores = &slot.copy_ready;
+
+            if (vk.vkQueueSubmit(graphics_queue, 1, &ready,
+                    VK_NULL_HANDLE) != VK_SUCCESS) {
+                return false;
+            }
+
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &slot.copy_ready;
+            submit.pWaitDstStageMask = &wait_stage;
+            submit.signalSemaphoreCount = 1;
+            submit.pSignalSemaphores = &slot.copy_done;
         }
 
         if (vk.vkQueueSubmit(
@@ -540,7 +571,15 @@ private:
         }
 
         if (separate_queue) {
-            if (vk.vkQueueWaitIdle(queue) != VK_SUCCESS) {
+            VkSubmitInfo done{
+                VK_STRUCTURE_TYPE_SUBMIT_INFO};
+
+            done.waitSemaphoreCount = 1;
+            done.pWaitSemaphores = &slot.copy_done;
+            done.pWaitDstStageMask = &wait_stage;
+
+            if (vk.vkQueueSubmit(graphics_queue, 1, &done,
+                    VK_NULL_HANDLE) != VK_SUCCESS) {
                 return false;
             }
 
@@ -548,7 +587,7 @@ private:
             if (!logged) {
                 logged = true;
                 LOG_INFO(Render_Vulkan,
-                    "HYBRID-QUEUE: separate transfer queue active");
+                    "HYBRID-QUEUE: GPU semaphore synchronization active");
             }
         }
 
@@ -846,6 +885,12 @@ private:
             if (slot.fence) {
                 vk.vkDestroyFence(device, slot.fence, nullptr);
             }
+            if (slot.copy_ready) {
+                vk.vkDestroySemaphore(device, slot.copy_ready, nullptr);
+            }
+            if (slot.copy_done) {
+                vk.vkDestroySemaphore(device, slot.copy_done, nullptr);
+            }
         }
 
         if (pool) {
@@ -905,6 +950,8 @@ private:
         VkDeviceMemory shared_memory{};
         VkCommandBuffer command{};
         VkFence fence{};
+        VkSemaphore copy_ready{};
+        VkSemaphore copy_done{};
         bool generated{};
     };
 
