@@ -145,7 +145,8 @@ public:
                 framegen.Prepare(cmdbuf, {}, extent, needs_hdr,
                                  scene, fresh_frame, picture);
 
-                PrepareHybridGeneration(cmdbuf);
+                hybrid_generated_ready =
+                    framegen.GenerateManual(cmdbuf, images[image_index]);
             }
             return;
         }
@@ -157,16 +158,7 @@ public:
 private:
 #ifdef RYTY_GPU
     bool hybrid_generated_ready{};
-    bool hybrid_generation_pending{};
-    VkCommandPool hybrid_fg_pool{};
-    VkCommandBuffer hybrid_fg_command{};
-    VkFence hybrid_fg_fence{};
-    VkSemaphore hybrid_fg_timeline{};
-    uint64_t hybrid_fg_value{};
 
-    void PrepareHybridGeneration(vk::CommandBuffer cmdbuf);
-    bool SubmitHybridGeneration();
-    void DestroyHybridGeneration();
 #endif
 
     /// Selects the best available swapchain image format
