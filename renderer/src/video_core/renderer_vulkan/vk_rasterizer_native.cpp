@@ -1094,7 +1094,7 @@ static bool HybridFgHudSplitRequested() {
     const char* hud = std::getenv("RYGT_HYBRID_FG_HUD");
 
     return hdr && hdr[0] == '1' &&
-           hud && hud[0] == '1' &&
+           (!hud || hud[0] != '0') &&
            RytyFrameGen::Requested();
 }
 
