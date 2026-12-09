@@ -431,17 +431,23 @@ void Swapchain::Create(u32 width_, u32 height_) {
             }
         }
 
-        LOG_ERROR(Render_Vulkan,
-            "HYBRID-HDR3: initialization failed");
+        LOG_WARNING(Render_Vulkan,
+            "HYBRID-HDR3: initialization failed, falling back to Vulkan");
 
-        ASSERT_MSG(!was_hybrid,
-            "Failed to recreate hybrid HDR backend");
-
+        images.clear();
         supports_hdr = false;
         needs_hdr = false;
 
+        RefreshSurfaceFormat(true);
+
         g_swapchain_hdr10.store(
-            false, std::memory_order_relaxed);
+            needs_hdr, std::memory_order_relaxed);
+
+        if (was_hybrid) {
+            ImGui::Core::OnSurfaceFormatChange(
+                needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format,
+                needs_hdr);
+        }
     }
 #endif
 
