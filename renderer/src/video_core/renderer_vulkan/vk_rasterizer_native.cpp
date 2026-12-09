@@ -1089,11 +1089,13 @@ static bool IsPrimaryDisplayExtent(vk::Extent2D extent) {
            g_display_slots[0].extent == extent;
 }
 
+bool IsHybridHdrBackendActive();
+
 static bool HybridFgHudSplitRequested() {
-    const char* hdr = std::getenv("RYGT_HYBRID_HDR");
+
     const char* hud = std::getenv("RYGT_HYBRID_FG_HUD");
 
-    return hdr && hdr[0] == '1' &&
+    return IsHybridHdrBackendActive() &&
            (!hud || hud[0] != '0') &&
            RytyFrameGen::Requested();
 }

@@ -41,6 +41,11 @@
 namespace Vulkan {
 
 static std::atomic<bool> g_swapchain_hdr10{};
+static std::atomic<bool> g_hybrid_hdr_active{};
+
+bool IsHybridHdrBackendActive() {
+    return g_hybrid_hdr_active.load(std::memory_order_acquire);
+}
 
 #include "video_core/renderer_vulkan/vk_hybrid_hdr.inl"
 
@@ -396,6 +401,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
                 candidate->CreateRenderImages(images)) {
 
                 hybrid_hdr = std::move(candidate);
+                g_hybrid_hdr_active.store(true, std::memory_order_release);
 
                 supports_hdr = true;
                 needs_hdr = true;
@@ -1142,6 +1148,7 @@ void Swapchain::Destroy() {
 
 #ifdef _WIN32
     if (hybrid_hdr) {
+        g_hybrid_hdr_active.store(false, std::memory_order_release);
         hybrid_hdr.reset();
         images.clear();
     }
