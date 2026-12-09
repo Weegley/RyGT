@@ -419,8 +419,20 @@ private:
         const auto device =
             static_cast<VkDevice>(instance.GetDevice());
 
-        const auto queue =
+        const auto graphics_queue =
             static_cast<VkQueue>(instance.GetGraphicsQueue());
+
+        const char* setting =
+            std::getenv("RYGT_HYBRID_TRANSFER_QUEUE");
+
+        const auto extra_queue =
+            static_cast<VkQueue>(instance.GetFrameGenQueue(0));
+
+        const bool separate_queue =
+            setting && setting[0] == '1' && extra_queue;
+
+        const auto queue =
+            separate_queue ? extra_queue : graphics_queue;
 
         const uint32_t family =
             instance.GetGraphicsQueueFamilyIndex();
@@ -516,9 +528,28 @@ private:
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &slot.command;
 
+        if (separate_queue) {
+            if (vk.vkQueueWaitIdle(graphics_queue) != VK_SUCCESS) {
+                return false;
+            }
+        }
+
         if (vk.vkQueueSubmit(
                 queue, 1, &submit, slot.fence) != VK_SUCCESS) {
             return false;
+        }
+
+        if (separate_queue) {
+            if (vk.vkQueueWaitIdle(queue) != VK_SUCCESS) {
+                return false;
+            }
+
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-QUEUE: separate transfer queue active");
+            }
         }
 
         return true;
