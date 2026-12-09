@@ -2622,7 +2622,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     if (!swapchain.IsHybridHDR()) {
         info.AddSignal(swapchain.GetPresentReadySemaphore());
     }
-    info.AddSignal(frame->present_done);
+    const bool hybrid = swapchain.IsHybridHDR();
+
+    if (!hybrid) {
+        info.AddSignal(frame->present_done);
+    }
+
     const u64 present_tick = scheduler.Flush(info);
 
     if (swapchain.IsHybridHDR()) {
@@ -2644,6 +2649,24 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
 #endif
         steps.Lap(5);
         const bool presented = swapchain.Present(anti_lag_frame);
+
+        if (hybrid) {
+            const vk::SubmitInfo completion{};
+
+            const auto result = instance.GetGraphicsQueue().submit(
+                completion, frame->present_done);
+
+            ASSERT_MSG(result == vk::Result::eSuccess,
+                "Hybrid frame completion failed: {}",
+                vk::to_string(result));
+
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-FG-LIFETIME: deferred frame completion active");
+            }
+        }
 #ifndef NDEBUG
         if (trace) {
             trace->swapchain_return = Common::FrameQueueTrace::Now(trace->ticket);
