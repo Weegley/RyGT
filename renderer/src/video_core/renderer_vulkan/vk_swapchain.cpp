@@ -653,6 +653,12 @@ bool Swapchain::Present(u64 anti_lag_frame) {
         instance.AntiLagPresent(anti_lag_frame);
 
 #ifdef RYTY_GPU
+        if (hybrid_generation_pending &&
+            !SubmitHybridGeneration()) {
+            needs_recreation = true;
+            return false;
+        }
+
         if (hybrid_generated_ready) {
             hybrid_generated_ready = false;
 
@@ -1107,6 +1113,180 @@ void Swapchain::SetSurfaceProperties() {
     }
 }
 
+#ifdef RYTY_GPU
+void Swapchain::PrepareHybridGeneration(vk::CommandBuffer cmdbuf) {
+    hybrid_generation_pending = false;
+
+    const char* setting = std::getenv("RYGT_HYBRID_FG_QUEUE");
+
+    if (setting && setting[0] == '1' &&
+        instance.GetFrameGenQueue(0)) {
+        hybrid_generation_pending = true;
+        return;
+    }
+
+    hybrid_generated_ready =
+        framegen.GenerateManual(cmdbuf, images[image_index]);
+}
+
+bool Swapchain::SubmitHybridGeneration() {
+    hybrid_generation_pending = false;
+
+    auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const auto device = static_cast<VkDevice>(instance.GetDevice());
+    const auto graphics = static_cast<VkQueue>(instance.GetGraphicsQueue());
+    const auto compute = static_cast<VkQueue>(instance.GetFrameGenQueue(0));
+
+    if (!hybrid_fg_pool) {
+        VkCommandPoolCreateInfo pool{
+            VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pool.queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex();
+
+        if (vk.vkCreateCommandPool(device, &pool, nullptr,
+                &hybrid_fg_pool) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkCommandBufferAllocateInfo alloc{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        alloc.commandPool = hybrid_fg_pool;
+        alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc.commandBufferCount = 1;
+
+        if (vk.vkAllocateCommandBuffers(device, &alloc,
+                &hybrid_fg_command) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkFenceCreateInfo fence{
+            VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+        if (vk.vkCreateFence(device, &fence, nullptr,
+                &hybrid_fg_fence) != VK_SUCCESS) {
+            return false;
+        }
+
+        VkSemaphoreTypeCreateInfo type{
+            VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+
+        VkSemaphoreCreateInfo sem{
+            VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+
+        if (vk.vkCreateSemaphore(device, &sem, nullptr,
+                &hybrid_fg_timeline) != VK_SUCCESS) {
+            return false;
+        }
+
+        LOG_INFO(Render_Vulkan,
+            "HYBRID-FG-QUEUE: secondary queue initialized");
+    }
+
+    if (vk.vkWaitForFences(device, 1, &hybrid_fg_fence,
+            VK_TRUE, 10000000000ULL) != VK_SUCCESS ||
+        vk.vkResetCommandBuffer(hybrid_fg_command, 0) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkCommandBufferBeginInfo begin{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+    if (vk.vkBeginCommandBuffer(hybrid_fg_command, &begin) != VK_SUCCESS) {
+        return false;
+    }
+
+    hybrid_generated_ready = framegen.GenerateManual(
+        vk::CommandBuffer(hybrid_fg_command), images[image_index]);
+
+    if (vk.vkEndCommandBuffer(hybrid_fg_command) != VK_SUCCESS) {
+        return false;
+    }
+
+    const uint64_t ready_value = ++hybrid_fg_value;
+    const uint64_t done_value = ++hybrid_fg_value;
+
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    VkTimelineSemaphoreSubmitInfo ready_time{
+        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ready_time.signalSemaphoreValueCount = 1;
+    ready_time.pSignalSemaphoreValues = &ready_value;
+
+    VkSubmitInfo ready{
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, &ready_time};
+    ready.signalSemaphoreCount = 1;
+    ready.pSignalSemaphores = &hybrid_fg_timeline;
+
+    if (vk.vkQueueSubmit(graphics, 1, &ready,
+            VK_NULL_HANDLE) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkTimelineSemaphoreSubmitInfo fg_time{
+        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    fg_time.waitSemaphoreValueCount = 1;
+    fg_time.pWaitSemaphoreValues = &ready_value;
+    fg_time.signalSemaphoreValueCount = 1;
+    fg_time.pSignalSemaphoreValues = &done_value;
+
+    VkSubmitInfo fg{
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, &fg_time};
+    fg.waitSemaphoreCount = 1;
+    fg.pWaitSemaphores = &hybrid_fg_timeline;
+    fg.pWaitDstStageMask = &stage;
+    fg.commandBufferCount = 1;
+    fg.pCommandBuffers = &hybrid_fg_command;
+    fg.signalSemaphoreCount = 1;
+    fg.pSignalSemaphores = &hybrid_fg_timeline;
+
+    if (vk.vkResetFences(device, 1, &hybrid_fg_fence) != VK_SUCCESS ||
+        vk.vkQueueSubmit(compute, 1, &fg, hybrid_fg_fence) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkTimelineSemaphoreSubmitInfo done_time{
+        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    done_time.waitSemaphoreValueCount = 1;
+    done_time.pWaitSemaphoreValues = &done_value;
+
+    VkSubmitInfo done{
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, &done_time};
+    done.waitSemaphoreCount = 1;
+    done.pWaitSemaphores = &hybrid_fg_timeline;
+    done.pWaitDstStageMask = &stage;
+
+    if (vk.vkQueueSubmit(graphics, 1, &done,
+            VK_NULL_HANDLE) != VK_SUCCESS) {
+        return false;
+    }
+
+    return true;
+}
+
+void Swapchain::DestroyHybridGeneration() {
+    auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const auto device = static_cast<VkDevice>(instance.GetDevice());
+
+    if (hybrid_fg_fence)
+        vk.vkDestroyFence(device, hybrid_fg_fence, nullptr);
+    if (hybrid_fg_timeline)
+        vk.vkDestroySemaphore(device, hybrid_fg_timeline, nullptr);
+    if (hybrid_fg_pool)
+        vk.vkDestroyCommandPool(device, hybrid_fg_pool, nullptr);
+
+    hybrid_fg_fence = {};
+    hybrid_fg_timeline = {};
+    hybrid_fg_pool = {};
+    hybrid_fg_command = {};
+    hybrid_fg_value = 0;
+    hybrid_generation_pending = false;
+    hybrid_generated_ready = false;
+}
+#endif
+
 void Swapchain::Destroy() {
     vk::Device device = instance.GetDevice();
     const auto wait_result = device.waitIdle();
@@ -1114,6 +1294,10 @@ void Swapchain::Destroy() {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));
     }
+
+#ifdef RYTY_GPU
+    DestroyHybridGeneration();
+#endif
 
     for (auto& image_view : images_view) {
         device.destroyImageView(image_view);
