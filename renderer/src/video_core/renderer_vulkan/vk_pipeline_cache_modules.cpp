@@ -10,8 +10,10 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx) 
 
 vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
                                                  Storage::DataBase& store) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     static u64 loaded = 0;
     static u64 prefetched = 0;
+#endif
     if (&store == &Storage::DataBase::Instance()) {
         // PERF-GT7-118: made by a store reader already.
         std::scoped_lock lk{prefetched_mutex};
@@ -19,12 +21,14 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
             it != prefetched_modules.end()) {
             const auto module = it->second;
             prefetched_modules.erase(it);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             if (++prefetched % 500 == 0) {
                 LOG_WARNING(Render_Vulkan,
                             "PERF-GT7-118: {} stored modules made by the store readers ({} on "
                             "this thread; {} waiting, {} destroyed untaken)",
                             prefetched, loaded, prefetched_modules.size(), prefetched_evicted);
             }
+#endif
             return module;
         }
     }
@@ -70,11 +74,13 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
         }
         return {};
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (++loaded % 500 == 0) {
         LOG_WARNING(Render_Vulkan,
                     "PERF-032: {} shader S().modules loaded from the store instead of translated",
                     loaded);
     }
+#endif
     return CompileSPV(spv, instance.GetDevice(), instance.IsShaderObjectEnabled());
 }
 
@@ -159,7 +165,14 @@ void PipelineCache::LoadElseScopeFixed() {
     else_scope_fixed_path = VideoCore::ShaderStoreMarksPath(
         Common::FS::GetUserPath(Common::FS::PathType::CacheDir), serial, store.StorePath(),
         store.UsesCompatibleSibling());
-    std::ifstream file{else_scope_fixed_path};
+    // PERF-SGT-443: kept in the store's pack; the file of earlier builds (beside the store for the
+    // first store, in it for a sibling) is read until the marks are saved there.
+    std::string text = store.IsOpened() ? store.ReadStoreText("else-scope-fix", false) : std::string{};
+    if (text.empty()) {
+        std::ifstream file{else_scope_fixed_path, std::ios::binary};
+        text.assign(std::istreambuf_iterator<char>{file}, {});
+    }
+    std::istringstream file{text};
     std::string line;
     while (std::getline(file, line)) {
         std::istringstream fields{line};
@@ -181,11 +194,24 @@ void PipelineCache::SaveElseScopeFixed() const {
     if (else_scope_fixed_path.empty()) {
         return;
     }
-    std::ofstream file{else_scope_fixed_path, std::ios::trunc};
+    std::ostringstream file;
     for (const auto& [hash, program] : else_scope_fixed) {
         file << std::hex << hash << ' ' << std::dec << program.boundary << ' ' << program.fixes
              << '\n';
     }
+    const std::string text = file.str();
+    auto& store = Storage::DataBase::Instance();
+    // PERF-SGT-443: into the store's pack; the file of earlier builds goes (a first store's
+    // in-store file was never read: it went too).
+    if (store.IsOpened() && store.StoreFilesPacked()) {
+        if (store.WriteStoreFile("else-scope-fix",
+                                 std::span{reinterpret_cast<const u8*>(text.data()), text.size()})) {
+            std::error_code ec;
+            std::filesystem::remove(else_scope_fixed_path, ec);
+        }
+        return;
+    }
+    std::ofstream{else_scope_fixed_path, std::ios::trunc} << text;
 }
 
 bool PipelineCache::HullWaitBudgeted(SwStage sw_stage, const Shader::ShaderParams& params) {

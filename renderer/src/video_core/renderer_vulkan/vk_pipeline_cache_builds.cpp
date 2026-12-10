@@ -66,6 +66,8 @@ static bool KeysAtBuildEnd() {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
+      SCOPE_EXIT { build.new_shader_work.Release(); };
       const bool diag = DiagPrecompile();
       const auto diag_start = std::chrono::steady_clock::now();
       if (diag) ++g_diag_in_flight;
@@ -171,6 +173,7 @@ void PipelineCache::PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& bu
         return;
     }
     QueueBuild(build, BuildQueue::Kind::Urgent);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     static std::atomic<u32> logged{};
     if (const u32 n = logged++; n < 64 || n % 500 == 0) {
         const auto* fragment = build->infos[u32(Shader::SwStage::Fragment)];
@@ -180,6 +183,7 @@ void PipelineCache::PromoteSkippedBuild(const std::shared_ptr<PipelineBuild>& bu
                     "queue: its draws were skipped and their picture read ({} so far)",
                     vertex ? vertex->pgm_hash : 0, fragment ? fragment->pgm_hash : 0, n + 1);
     }
+#endif
 }
 
 #ifdef RYTY_GPU
@@ -468,6 +472,12 @@ bool PipelineCache::FinishBuildUnlocked(const std::shared_ptr<PipelineBuild>& bu
 
 std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::StartPipelineBuild(bool urgent, bool in_order) {
     auto build = MakePipelineBuild();
+    // FIX-SGT-411: a draw's build with a shader the store lacked shows the compile notice.
+    if (std::ranges::any_of(build->infos, [](const Shader::Info* info) {
+            return info && info->new_this_session;
+        })) {
+        build->new_shader_work.Take();
+    }
     build->urgent = urgent && !in_order;
     QueueBuild(build, !urgent ? BuildQueue::Kind::Normal
                             : in_order ? BuildQueue::Kind::Soon : BuildQueue::Kind::Urgent);

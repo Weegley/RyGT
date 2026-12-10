@@ -48,6 +48,7 @@
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
@@ -236,8 +237,10 @@ public:
                         std::span<const Shader::Info* const> stages, bool is_indexed,
                         u32 index_offset);
 
-    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default): whether the guest's occlusion
-    /// queries are counted and its predication on them obeyed (see OcclusionQueryBook).
+    /// FIX-SGT-357: the default when SHADGT_OCCLUSION_PREDICATION is not set (false on AMD).
+    static void SetOcclusionPredicationDefault(bool on);
+    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default, off on AMD): whether the guest's
+    /// occlusion queries are counted and its predication on them obeyed (see OcclusionQueryBook).
     static bool OcclusionPredicationOn();
     /// FIX-SGT-314: on the recorder, in order with the draws: a ZPASS_DONE event at `address`.
     void OnZpassDone(VAddr address);
@@ -408,6 +411,15 @@ private:
         /// stored without a key (FIX-GT7-081).
         Native::SameTexelRun run_texels;
         u64 resource_recording_serial = 0;
+        /// PERF-SGT-447: where the command ring stood right after this list's last full barrier
+        /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.
+        u64 full_barrier_mark = ~u64{0};
+        const void* full_barrier_ring = nullptr; ///< the ring that mark is in
+        /// PERF-SGT-448: the last feedback draw's pictures are still in the feedback-loop layout;
+        /// fb_restore puts them back in GENERAL (recorded before the ring's next command, unless
+        /// the next feedback draw on the same pictures takes them as they are).
+        bool fb_held = false;
+        boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
         std::vector<const Native::ImageEntry*> attach_dirty;
@@ -604,6 +616,13 @@ private:
     void BeginRendering(const RenderState& state);
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
     void GlobalBarrier(std::source_location where = std::source_location::current());
+    /// PERF-SGT-447: a full barrier and these image barriers in one command.
+    void GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
+                           std::source_location where = std::source_location::current());
+    /// PERF-SGT-448: records a held feedback draw's change back to GENERAL (the ring's hook).
+    static void FlushFeedbackHold(void* stream);
+    /// PERF-SGT-448: the same, from the recorder (a list's end, eviction).
+    static void ReleaseFeedbackHold(Stream& s);
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
@@ -1162,7 +1181,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
-                                                                bool mirror);
+                                                                bool mirror, bool copy_small);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the
     /// shader reads it, valid while the registry made or dropped no picture and no memory was
     /// unmapped since.
@@ -1192,8 +1211,11 @@ private:
     /// A guest range as a buffer the GPU can bind: imported guest memory read and written in
     /// place, else (reads only) a copy in upload memory.
     /// `mirror`: read-only data worth a copy in video memory (NAT-150: vertices, indices).
+    /// copy_small (PERF-SGT-462): a read that is not in a region is copied into the list's
+    /// upload memory.
     std::optional<std::pair<vk::Buffer, u64>> GuestBuffer(VAddr address, u64 size, bool write,
-                                                          bool mirror = false);
+                                                          bool mirror = false,
+                                                          bool copy_small = false);
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,
@@ -2399,6 +2421,7 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
+    Native::PollStride report_poll{Native::ClockPollDraws()}; ///< PERF-SGT-337: Report's clock
     bool copy_literal_samplers = false;
 };
 

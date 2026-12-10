@@ -1451,7 +1451,8 @@ inline bool ParallelRingOn() {
     return on;
 }
 
-// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=0 turns it off): GT7's occlusion pass works on one
+// PERF-SGT-284 (GT7; SHADGT_GT7_GRID_VRAM=1 turns it on, off by default since FIX-SGT-357):
+// GT7's occlusion pass works on one
 // 855 KB block of its per-frame memory (two places, used every other frame). Eight compute
 // programs use it in a row: 0x5ddb85fd clears the depth grid at its start, 0x1efca59c rasterizes
 // triangles into it with atomicMin/Max, 0x02fd4648 reduces it into the upper part, three write a
@@ -1467,12 +1468,13 @@ inline namespace NativeRendererShared {
 
 /// GT7's 512x256 depth grid and its mips, at the block's start.
 constexpr u64 GridTextureSize = 0xaae00;
-/// 0 off, 1 on with changed-word write-backs (GT7's default), 2 on with whole-block write-backs.
+/// 0 off (the default: FIX-SGT-357, it hitched GT7 races on an RTX 5070 Ti, RyGT #244), 1 on with
+/// changed-word write-backs, 2 on with whole-block write-backs.
 inline int GridVramMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_GT7_GRID_VRAM");
         if (env && *env) return std::atoi(env);
-        return Common::IsGt7() ? 1 : 0;
+        return 0;
     }();
     return mode;
 }
@@ -2056,6 +2058,37 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
         gpu_write_pages[page] = frame;
     }
+}
+
+inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+    std::scoped_lock lock{gpu_writes_mutex};
+    for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
+        const auto it = gpu_write_pages.find(page);
+        if (it != gpu_write_pages.end() && it->second + 4 >= frame) return true;
+    }
+    return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
+        return std::get<0>(w) + 4 >= frame && std::get<1>(w) < address + size &&
+               address < std::get<2>(w);
+    });
+}
+
+// PERF-SGT-462: in races and replays small read-only shader buffers (constants) were read by the
+// GPU in place, from imported guest memory in system RAM: GT7 rewrites most of them every frame,
+// so they never get a mirror in video memory, and each draw's reads went over PCIe. Buffers up
+// to this many bytes are copied into the list's upload memory when the draw is recorded, as the
+// menus already do (FIX-170), unless GPU work bound or wrote their memory in the last four
+// frames (PERF-SGT-247's record) or a region holds them. GT7's paused Tokyo cockpit replay,
+// RTX 4070 Laptop: GPU 78-87% -> 69-79% busy at 2-3 W less, 630 in-place binds a frame left,
+// for 3.9 MB copied a frame (frame rate on against off not timed on this form). Larger limits
+// cost the CPU more than they save (8 KB: 21 MB a frame, 16 KB: 69 MB). SHADGT_SMALL_BUFFER_COPY=<bytes>: the limit (0: off, at most 64 KiB);
+// unset: 4 KiB in GT7, off elsewhere. Needs PERF-SGT-247's record.
+inline u64 SmallBufferCopyBytes() {
+    static const u64 bytes = [] {
+        const char* env = std::getenv("SHADGT_SMALL_BUFFER_COPY");
+        if (env && *env) return std::min<u64>(std::strtoull(env, nullptr, 0), 64_KB);
+        return Common::IsGt7() ? u64{4_KB} : u64{0};
+    }();
+    return ComputePrefixSnapshotOn() ? bytes : 0;
 }
 
 inline VAddr NativeInplaceFrom() {

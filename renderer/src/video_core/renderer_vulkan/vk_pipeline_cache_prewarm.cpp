@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's precompiled pipelines, prewarm and skip reasons, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/precompile_record.h"
 
 namespace Vulkan {
 
@@ -43,7 +44,8 @@ static bool AsyncMenuPipelines() {
 // as before and, of the rest, only what the record doesn't name: new stored pipelines.
 //
 // The fingerprint: the driver (in the file name and the text), the store's version and switches,
-// every SHADGT_ and SHARED_ switch but the diagnostic ones, and where the driver's cache lives.
+// the SHADGT_ and SHARED_ switches that change how a stored pipeline is built (SwitchesHash,
+// PERF-SGT-363), and where the driver's cache lives.
 // PERF-SGT-307: not the renderer. Its commit and the file's size and time were in it, so every
 // new or swapped renderer built all of GT7's 29,255 stored pipelines again on the splash screen
 // (minutes). What a stored pipeline is comes from its stored SPIR-V, whose translations the
@@ -55,6 +57,10 @@ static bool AsyncMenuPipelines() {
 // cache file, the file must have loaded at least the bytes it held, so a lost or rotated file
 // (FIX-SGT-010) builds everything.
 // Written whole to a temporary and renamed, with a checksum; a record that fails it is ignored.
+// FIX-SGT-440: one record per shader store (a tagged or .vN store kept overwriting the main
+// store's), written as the builds finish rather than only after all of them. What discards a
+// record is then only what changes the pipelines: the driver (a new file), the store's version,
+// a counted switch (SwitchesHash), or a driver cache that lost entries.
 // SHADGT_PRECOMPILE_ONCE=0: every start builds everything, as before; 1: on AMD too (off there by
 // default: unmeasured, and its driver cache did not serve every library from whole binaries,
 // PERF-SGT-147).
@@ -73,7 +79,16 @@ static std::filesystem::path PrecompiledPath(const std::filesystem::path& driver
     return path;
 }
 
-// The switches that can change what a pipeline is; diagnostics and the prewarm's own are left out.
+// FIX-SGT-440: this store's and fingerprint's own record (PrecompileRecord::StorePath).
+static std::filesystem::path StorePrecompiledPath(const std::filesystem::path& driver_cache,
+                                                  std::string_view fingerprint) {
+    auto& store = Storage::DataBase::Instance();
+    return PrecompileRecord::StorePath(
+        PrecompiledPath(driver_cache),
+        store.IsOpened() ? store.StorePath().filename().string() : std::string{}, fingerprint);
+}
+
+// The switches that can change what a stored pipeline is built into (PERF-SGT-363).
 static u64 SwitchesHash() {
     std::vector<std::string> switches;
 #ifdef _WIN32
@@ -88,39 +103,57 @@ static u64 SwitchesHash() {
 #else
     for (char** entry = environ; entry && *entry; ++entry) switches.emplace_back(*entry);
 #endif
-    // Switches that don't change what a stored pipeline compiles to, by name after SHADGT_ or
-    // SHARED_ (in GT7 an old RYGT_ name is read as both, SWITCH-001). A stored pipeline is built
-    // from its stored key and SPIR-V; these act on the game, on draws or on the picture, so at
-    // most they make the game ask for other pipelines, which the precompile builds as new ones.
-    // PERF-SGT-310: the launcher sets most of them from its pages and test scripts don't, so
-    // every start from the other one built all stored pipelines again.
-    // - whether, how long or how much the precompile runs (SHADGT_PREWARM_WHOLE_PIPELINES,
-    //   SHADGT_PRECOMPILE_LIBRARIES_ONLY and the like change what is built, so they stay in);
-    // - game code and scripts, frame pacing and latency, the game language, guest memory;
-    // - the scene's size and shape, the PS4 Pro mode (the game's programs, which are new keys);
-    // - upscaling and frame generation, and the samplers' LOD bias (samplers are not part of a
-    //   pipeline: game pipelines have no immutable samplers);
-    // - the shader manifest's recording and pre-translation (when translations are made, not
-    //   what they are: the store's version covers that), and the driver cache's size budget.
-    static constexpr std::string_view ignored[]{
-        "PREWARM", "PREWARM_LIMIT", "PRECOMPILE_ONCE", "PRECOMPILE_KEEP", "PRECOMPILE_HOLD_MAX_S",
-        "PRECOMPILE_START_GATE",
-        "PATCH", "SCRIPTS", "FPS_LOCK", "ANTI_LAG", "SYSTEM_LANGUAGE", "NATIVE_INPLACE_RANGES",
-        "NATIVE_INPLACE_FROM",
-        "ASPECT", "WIDE_SCENE", "UI_HIRES", "SCENE_WIDTH", "SCENE_HEIGHT",
-        "EXPERIMENTAL_SCENE_VIEWPORT", "LOW_RES_COMPOSITION", "NEO", "NEO_TV", "PS4_PRO",
-        "UPSCALE_QUALITY", "DLSS_QUALITY", "DLSS_TEMPORAL", "DLSS_STREAMLINE",
-        "DLSS_TEMPORAL_MIP_BIAS", "DLSS_TEMPORAL_MIP_EXTRA", "FSR_TEMPORAL", "DLSSG_FRAMES",
-        "TEXTURE_LOD_BIAS",
-        "MANIFEST_RECORD", "MANIFEST_PRETRANSLATE", "DRIVER_CACHE_MAX_MB"};
+    // PERF-SGT-363: only the switches that can change how a stored pipeline is built count, by
+    // name after SHADGT_ or SHARED_. Every other one was counted before (PERF-SGT-310 and
+    // FIX-SGT-341 left out a list), so a switch with nothing to do with shaders, such as
+    // SHADGT_HELD_LABEL_FLUSH=3, built all of GT7's ~75,000 stored pipelines again. In GT7 every
+    // old RYGT_ name the launcher or a script sets is also put in as SHADGT_ and SHARED_
+    // (SWITCH-001), runtime switches the renderer never reads included, so no list of switches to
+    // leave out could be complete.
+    // A stored pipeline is built from its stored key and the stored SPIR-V of its stages. A switch
+    // belongs here when it can change, for a key of the same name: the SPIR-V the driver is given
+    // (translation, the profile and runtime info, SPIR-V patches, which store or stored
+    // translation is used), the create info (layouts, descriptors, libraries or whole pipelines,
+    // shader objects, features the pipelines use), whether the precompile builds a stored record
+    // at all, or how the driver's cache is kept. A switch that only makes draws ask for other
+    // keys doesn't: new keys are built as new. When in doubt a switch is listed: a rebuild that
+    // wasn't needed is better than a record that skips pipelines built differently now, which
+    // then stall their first draws. A new switch of that kind must be added here
+    // (renderer/AGENTS.md).
+    static constexpr std::string_view counted[]{
+        // Translation: profile, runtime info and SPIR-V emit.
+        "AMD_BARYCENTRIC_ALL", "AMD_EXPLICIT_VERTEX", "AMD_NAN_RULES",
+        "AMD_SINGLE_SAMPLE_BARYCENTRIC", "AMD_VERTEX_ORDER", "BRANCH_OFF_DESCRIPTORS",
+        "BUFFER_JUNK_FILTER", "DEPTH_CLIP_CONTROL", "DEPTH_MIN_OFFSET", "DIRECT",
+        "DIRECT_LOAD_GROUPS", "DISCARD_KILL", "FLOAT64", "FLOAT_ATOMIC_EXACT", "FMASK_KEY",
+        "FP32_IMAGE_ATOMICS", "FP64_IMMEDIATES", "FRAGMENT_IN_PLACE", "GARBAGE_VSHARP_PLAIN",
+        "HDR_PAPER_WHITE_NITS", "INTERP_BY_ATTRIBUTE", "INVARIANT_POSITION", "LANE_READ_UNBRANCH",
+        "LDS_BARRIERS", "LEARNED_DIRECT", "MANUAL_INTERP", "MANUAL_INTERP_ALL", "MED3_NAN",
+        "MSAA_ARRAY_SAMPLE", "NAN_TRACE", "NATIVE", "NATIVE_CUBE", "NEO_PIXEL_RATE", "NEO_SAMPLE0",
+        "NEO_SDWA_CMP", "NULL_UNKNOWN_BUFFER_FORMAT", "ORDER_COMPACT", "QUAD_CONTROL",
+        "RELAXED_FLOAT", "TESSELLATION", "TESS_ATTR_PAD", "TESS_LDS_EMULATION", "TESS_LDS_SPREAD",
+        "UNNORMALIZED_MIP",
+        "VERTEX_IN_PLACE", "VERTEX_ORDER",
+        // The shader store and which stored translations are used.
+        "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
+        // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.
+        "AMD_CACHED_FRAGMENT_SETS", "AMD_PIPELINE_POLICY", "AMD_WHOLE_TESSELLATION", "DISABLE_PERF",
+        "DYNAMIC_BUFFER_OFFSETS", "GPL", "NEO_COVERAGE_TRUNCATE", "NO_LIBRARIES",
+        "NVIDIA_CACHED_FRAGMENT_SETS", "PIPELINE_LTO", "PUSH_DESCRIPTORS", "SAMPLE_LOCATIONS",
+        "SAMPLE_LOCATIONS_2X", "SHADER_OBJECT", "SHADER_OBJECT_TESS", "SIMULATE_GPU",
+        "SIMULATE_SKIP", "SO_HASH_MASK", "SO_HASH_TERMS", "SO_HASH_VALUE", "SO_INDEPENDENT",
+        "SO_LINK", "SO_SKIP", "SO_SKIP_HASHES", "SO_WITHOUT_MAINT11", "WHOLE_GEOMETRY",
+        // What the precompile builds.
+        "PRECOMPILE_LIBRARIES_ONLY", "PRECOMPILE_NO_PS", "PREWARM_WHOLE_PIPELINES",
+        // How the driver's cache is kept.
+        "AMD_WHOLE_BINARIES", "DRIVER_CACHE", "PIPELINE_BINARIES",
+        "PIPELINE_BINARY_INTERNAL_CACHE", "PIPELINE_CACHE_FILES", "PIPELINE_CACHE_FILES_MB",
+        "SO_CACHE"};
     std::erase_if(switches, [](const std::string& s) {
         std::string_view name = std::string_view{s}.substr(0, s.find('='));
-        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_")) ||
-            name.starts_with("SHADGT_DIAG_") || name.starts_with("SHARED_DIAG")) {
-            return true;
-        }
+        if (!(name.starts_with("SHADGT_") || name.starts_with("SHARED_"))) return true;
         name.remove_prefix(7); // both prefixes are 7 characters
-        return std::ranges::find(ignored, name) != std::end(ignored);
+        return std::ranges::find(counted, name) == std::end(counted);
     });
     std::ranges::sort(switches);
     std::string joined;
@@ -140,8 +173,7 @@ std::string PipelineCache::PrecompiledFingerprint() {
     auto& store = Storage::DataBase::Instance();
     std::string version;
     if (store.IsOpened()) {
-        std::ifstream in{store.StorePath() / "store-version.txt", std::ios::binary};
-        version.assign(std::istreambuf_iterator<char>{in}, {});
+        version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
@@ -157,18 +189,38 @@ std::string PipelineCache::PrecompiledFingerprint() {
 // How much of the driver's cache is there: per-pipeline files, or the bytes of the one file.
 static u64 DriverCacheHolding(const Instance& instance, vk::Device device, vk::PipelineCache cache) {
     if (PipelineCacheFiles::On(instance)) {
-        const auto& folder = PipelineCacheFiles::detail::Folder(instance);
-        u64 files = 0;
-        std::error_code ec;
-        for (auto it = std::filesystem::directory_iterator(folder, ec);
-             !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
-            files += it->path().extension() == ".vkpc";
-        }
-        return files;
+        // PERF-SGT-443: in the pack and in files of earlier builds alike.
+        return PipelineCacheFiles::detail::CountPipelines(PipelineCacheFiles::detail::Pack(instance),
+                                                          PipelineCacheFiles::detail::Folder(instance));
     }
     if (PipelineBinaryStore::StoresEverything(instance)) return 0;
     size_t size = 0;
     return device.getPipelineCacheData(cache, &size, nullptr) == vk::Result::eSuccess ? size : 0;
+}
+
+// FIX-SGT-440: the record was written only once every queued build was done. GT7's store reached
+// 111,586 stored pipelines with the preparation tour; one session built about 36,000 of them (the
+// splash's 900 s hold, then play), the game was closed before the rest, no record was written, and
+// every start held the splash for the full 900 s again, never getting further. While a precompile
+// runs, a record of the builds that finished is now written every PrecompiledProgressSeconds: a
+// pipeline's driver cache file is written when its build finishes (PipelineCacheFiles), so a
+// record names nothing the cache lacks, and the next start builds only the rest.
+// SHADGT_PRECOMPILE_PROGRESS_S=<seconds> (0: off, the record only after a whole pass, as before).
+// FIX-SGT-440 doesn't change the record's format: an earlier record is read as before.
+static std::chrono::seconds PrecompiledProgressSeconds() {
+    static const std::chrono::seconds interval = [] {
+        const char* env = std::getenv("SHADGT_PRECOMPILE_PROGRESS_S");
+        return std::chrono::seconds{env && *env ? std::strtoul(env, nullptr, 10) : 30ul};
+    }();
+    return interval;
+}
+
+// Only where every pipeline is stored on its own as its build finishes (a driver cache file each,
+// or the binary store): one driver cache file is saved later, so a game closed before then would
+// leave a record naming pipelines the cache lacks.
+static bool PrecompiledProgressOn(const Instance& instance) {
+    return PrecompiledProgressSeconds().count() != 0 &&
+           PipelineBinaryStore::StoresEverything(instance);
 }
 
 void PipelineCache::LoadPrecompiled() {
@@ -176,66 +228,63 @@ void PipelineCache::LoadPrecompiled() {
                      !std::getenv("SHADGT_PREWARM_LIMIT") && !driver_cache_path.empty() &&
                      !rejected_driver_cache.load();
     if (!precompiled_on) return;
-    const auto path = PrecompiledPath(driver_cache_path);
+    // FIX-SGT-440: where it is and what it must match, fixed for this start (the saver writes later).
+    precompiled_fingerprint = PrecompiledFingerprint();
+    precompiled_path = StorePrecompiledPath(driver_cache_path, precompiled_fingerprint);
+    // FIX-SGT-440: this store's record; before its first one, the record all stores shared (its
+    // fingerprint, store version and switches included, still has to match).
+    const auto& path = precompiled_path;
     std::ifstream in{path, std::ios::binary};
     if (!in) {
-        LOG_WARNING(Render_Vulkan, "FIX-SGT-255: no precompile record yet ({}): every stored "
-                                   "pipeline is built", path.filename().string());
-        return;
+        const auto shared = PrecompiledPath(driver_cache_path);
+        in = std::ifstream{shared, std::ios::binary};
+        if (!in) {
+            LOG_WARNING(Render_Vulkan, "FIX-SGT-255: no precompile record yet ({}): every stored "
+                                       "pipeline is built", path.filename().string());
+            return;
+        }
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-440: no record of this store's own yet; the one before "
+                                   "records were kept per store ({}) is read", shared.filename().string());
     }
     const std::string text{std::istreambuf_iterator<char>{in}, {}};
-    // magic \n fingerprint \n holding \n count \n names... \n xxh3 of everything before it
-    const auto last = text.rfind('\n', text.size() >= 2 ? text.size() - 2 : 0);
-    const std::string_view body{text.data(), last == std::string::npos ? 0 : last + 1};
-    if (last == std::string::npos ||
-        std::strtoull(text.c_str() + last + 1, nullptr, 16) != XXH3_64bits(body.data(), body.size())) {
+    auto record = PrecompileRecord::Decode(text);
+    if (!record) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record unreadable; every stored "
                                    "pipeline is built");
         return;
     }
-    std::istringstream lines{std::string{body}};
-    std::string magic, fingerprint, holding_text, count_text;
-    std::getline(lines, magic);
-    std::getline(lines, fingerprint);
-    std::getline(lines, holding_text);
-    std::getline(lines, count_text);
-    const u64 holding = std::strtoull(holding_text.c_str(), nullptr, 10);
     const u64 now_holding = DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache);
-    const std::string current = PrecompiledFingerprint();
-    const char* why = magic != PrecompiledMagic   ? "another format"
-                      : fingerprint != current    ? "driver, store or switches changed"
-                      : now_holding * 20 < holding * 19 ? "the driver's cache lost entries"
-                                                  : nullptr;
-    if (why) {
+    if (const char* why = PrecompileRecord::Rejection(*record, PrecompiledMagic,
+                                                      precompiled_fingerprint, now_holding)) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record not used ({}; cache {} of {}); "
-                                   "every stored pipeline is built", why, now_holding, holding);
+                                   "every stored pipeline is built", why, now_holding, record->holding);
         return;
     }
     std::scoped_lock lk{precompiled_mutex};
-    precompiled.reserve(std::strtoull(count_text.c_str(), nullptr, 10));
-    for (std::string name; std::getline(lines, name);) {
-        if (!name.empty()) precompiled.insert(std::move(name));
+    precompiled.reserve(record->names.size());
+    precompiled.insert(record->names.begin(), record->names.end());
+    // FIX-SGT-440: built at an earlier start, so in every partial record of this one.
+    if (PrecompiledProgressOn(instance)) {
+        precompiled_built.insert(precompiled_built.end(),
+                                 std::make_move_iterator(record->names.begin()),
+                                 std::make_move_iterator(record->names.end()));
     }
     LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record: {} stored pipelines already in the "
-                               "driver's cache (cache {} of {})", precompiled.size(), now_holding, holding);
+                               "driver's cache (cache {} of {})", precompiled.size(), now_holding,
+                               record->holding);
 }
 
-void PipelineCache::SavePrecompiled() {
-    if (!precompiled_on || !precompiled_save || precompiled_saved.exchange(true)) return;
+// FIX-SGT-440: written whole to a temporary and renamed; the final record and the partial ones
+// (PrecompiledProgressSaver) take turns.
+bool PipelineCache::WritePrecompiled(const std::unordered_set<std::string>& names, bool partial) {
+    std::scoped_lock write_lock{precompiled_write_mutex};
+    if (partial && precompiled_saved.load()) return false; // the whole pass's record is written
+    if (precompiled_path.empty()) return false;
     const auto start = std::chrono::steady_clock::now();
-    std::string body{PrecompiledMagic};
-    body += '\n';
-    body += PrecompiledFingerprint() + '\n';
-    body += fmt::format("{}\n", DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache));
-    size_t count = 0;
-    {
-        std::scoped_lock lk{precompiled_mutex};
-        count = precompiled.size();
-        body += fmt::format("{}\n", count);
-        for (const auto& name : precompiled) body += name + '\n';
-    }
-    body += fmt::format("{:016x}\n", XXH3_64bits(body.data(), body.size()));
-    const auto path = PrecompiledPath(driver_cache_path);
+    const std::string body = PrecompileRecord::Encode(
+        PrecompiledMagic, precompiled_fingerprint,
+        DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache), names);
+    const auto& path = precompiled_path; // FIX-SGT-440
     auto temp = path;
     temp += ".tmp";
     {
@@ -244,7 +293,7 @@ void PipelineCache::SavePrecompiled() {
         out.flush();
         if (!out) {
             LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record not written ({})", temp.string());
-            return;
+            return false;
         }
     }
     std::error_code ec;
@@ -252,10 +301,51 @@ void PipelineCache::SavePrecompiled() {
     if (ec) {
         std::filesystem::remove(temp, ec);
         LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record not written: {}", ec.message());
-        return;
+        return false;
     }
-    LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record written: {} stored pipelines in {:.0f} ms",
-                count, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record written{}: {} stored pipelines in {:.0f} ms",
+                partial ? " (FIX-SGT-440: the builds finished so far)" : "", names.size(),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    return true;
+}
+
+void PipelineCache::SavePrecompiled() {
+    if (!precompiled_on || !precompiled_save || precompiled_saved.exchange(true)) return;
+    // After a whole pass: every stored pipeline it queued, as before FIX-SGT-440 (one a draw took,
+    // or one that failed, isn't built again at every splash).
+    std::unordered_set<std::string> names;
+    {
+        std::scoped_lock lk{precompiled_mutex};
+        names = precompiled;
+    }
+    WritePrecompiled(names, false);
+}
+
+void PipelineCache::PrecompiledProgressSaver(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadGT:PrecompileRecord");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+    if (!PrecompiledProgressOn(instance)) return;
+    const auto interval = PrecompiledProgressSeconds();
+    std::unordered_set<std::string> built; // this thread's own: the lock is held only to swap
+    size_t written = 0;
+    auto next = std::chrono::steady_clock::now() + interval;
+    while (!stop.stop_requested() && !precompiled_saved.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{250});
+        if (std::chrono::steady_clock::now() < next) continue;
+        next = std::chrono::steady_clock::now() + interval;
+        if (!precompiled_loaded.load()) continue; // the reader hasn't read the record yet
+        if (!precompiled_on) return;
+        std::vector<std::string> finished;
+        {
+            std::scoped_lock lk{precompiled_mutex};
+            finished.swap(precompiled_built);
+        }
+        built.insert(std::make_move_iterator(finished.begin()),
+                     std::make_move_iterator(finished.end()));
+        if (built.size() == written) continue;
+        if (stop.stop_requested() || precompiled_saved.load()) return;
+        if (WritePrecompiled(built, true)) written = built.size();
+    }
 }
 
 void PipelineCache::PrewarmRead(std::stop_token stop) {
@@ -333,6 +423,7 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
     // FIX-SGT-255: the most used PrecompileKeep() as before (they stay built for the first
     // draws), and of the rest only those no finished precompile built with this fingerprint.
     LoadPrecompiled();
+    precompiled_loaded = true; // FIX-SGT-440: PrecompiledProgressSaver may write from now on
     if (precompiled_on) {
         std::unordered_set<std::string> known;
         {
@@ -384,6 +475,7 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
       [&](size_t index) {
         const auto& name = keys[index].first;
         auto record = std::make_unique<PrewarmRecord>();
+        record->name = name; // FIX-SGT-440
         bool valid = false;
         try {
             Common::RecoverableScope recoverable;
@@ -486,14 +578,13 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
     }
 }
 
-// FIX-SGT-099: SHADGT_PRECOMPILE_HOLD_MAX_S=<seconds> shortens the hold's 15 minutes, to see what
-// its end does to the work still running. It can't lengthen them.
-static std::chrono::seconds PrecompileHoldLimit() {
+// FIX-SGT-440: no stored pipeline built for this long (none read, translated or compiled) and the
+// game is let go: a stuck build can't keep the splash up for good. SHADGT_PRECOMPILE_STALL_S;
+// 0: never.
+static std::chrono::seconds PrecompileStallLimit() {
     static const std::chrono::seconds limit = [] {
-        constexpr unsigned long most = 15 * 60;
-        const char* env = std::getenv("SHADGT_PRECOMPILE_HOLD_MAX_S");
-        const unsigned long asked = env ? std::strtoul(env, nullptr, 10) : 0;
-        return std::chrono::seconds{asked ? std::min(asked, most) : most};
+        const char* env = std::getenv("SHADGT_PRECOMPILE_STALL_S");
+        return std::chrono::seconds{env && *env ? std::strtoul(env, nullptr, 10) : 300ul};
     }();
     return limit;
 }
@@ -537,12 +628,40 @@ void PipelineCache::IdlePrewarm(bool splash) {
             install_us_at = install_us;
         }
     }
-    // PERF-102: released once every stored pipeline is built (or after PrecompileHoldLimit at most).
-    static const auto first_call = std::chrono::steady_clock::now();
-    if (PrecompileHoldsGame() &&
-        ((prewarm_reader_done && !GetPrecompileProgress().active) ||
-         std::chrono::steady_clock::now() - first_call > PrecompileHoldLimit())) {
-        ReleasePrecompileHold();
+    // PERF-102: released once every stored pipeline is built. FIX-SGT-440: no longer after 900 s
+    // at most: GT7's store reached 111,586 stored pipelines with the preparation tour, about 36,000
+    // were built in 900 s and the game then built the rest while it ran, stalling its first draws.
+    // The splash now waits for all of them (Common::GuestClock::PrecompileHoldMax, which
+    // SHADGT_PRECOMPILE_HOLD_MAX_S sets, can still end it), unless nothing moves for
+    // PrecompileStallLimit.
+    if (PrecompileHoldsGame()) {
+        using namespace std::chrono;
+        static const auto first_call = steady_clock::now();
+        static auto last_progress = first_call;
+        static u64 progress_at = ~u64{0};
+        const auto now = steady_clock::now();
+        const auto progress = GetPrecompileProgress();
+        const u64 progress_now = g_precompile_done.load(std::memory_order_relaxed) +
+                                 (g_precompile_total.load(std::memory_order_relaxed) << 32);
+        if (progress_now != progress_at || g_pretranslate_pending.load()) {
+            progress_at = progress_now;
+            last_progress = now;
+        }
+        const auto hold_max = Common::GuestClock::PrecompileHoldMax();
+        const auto stall = PrecompileStallLimit();
+        if (prewarm_reader_done && !progress.active) {
+            ReleasePrecompileHold();
+        } else if (hold_max.count() != 0 && now - first_call > hold_max) {
+            LOG_WARNING(Render_Vulkan, "FIX-SGT-440: the splash lets the game go after {} s "
+                        "(SHADGT_PRECOMPILE_HOLD_MAX_S) with {} of {} stored pipelines built",
+                        hold_max.count(), progress.done, progress.total);
+            ReleasePrecompileHold();
+        } else if (stall.count() != 0 && now - last_progress > stall) {
+            LOG_WARNING(Render_Vulkan, "FIX-SGT-440: no stored pipeline built for {} s; the splash "
+                        "lets the game go with {} of {} built (SHADGT_PRECOMPILE_STALL_S)",
+                        stall.count(), progress.done, progress.total);
+            ReleasePrecompileHold();
+        }
     }
     if (build_workers) {
         build_workers->SetBoost(splash);
@@ -583,6 +702,15 @@ void PipelineCache::AdoptPrewarmed() {
     const auto now = std::chrono::steady_clock::now();
     size_t adopted = 0;
     std::vector<std::shared_ptr<const void>> dropped;
+    std::vector<std::string> built_names; // FIX-SGT-440
+    SCOPE_EXIT {
+        if (!built_names.empty()) {
+            std::scoped_lock lk{precompiled_mutex};
+            precompiled_built.insert(precompiled_built.end(),
+                                     std::make_move_iterator(built_names.begin()),
+                                     std::make_move_iterator(built_names.end()));
+        }
+    };
     for (const auto& weak : finished) {
         const auto build = weak.lock();
         if (!build) {
@@ -604,6 +732,10 @@ void PipelineCache::AdoptPrewarmed() {
         if (!build->pipeline) {
             pending_builds.erase(pending);
             continue;
+        }
+        // FIX-SGT-440: built, so its driver cache entry is written; a partial record names it.
+        if (!build->libraries_only && !build->stored_name.empty()) {
+            built_names.push_back(std::move(build->stored_name));
         }
         if (build->libraries_only ||
             (prewarm_adopted >= PrecompileKeep() && !graphics_pipelines.contains(build->key))) {
@@ -792,6 +924,9 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
     // FEAT-GTS-470: past the pipelines the precompile keeps, only the stage libraries (AMD).
     build->libraries_only = PrecompileLibrariesOnly() && ++prewarm_installed > PrecompileKeep();
     build->sdata = record.sdata;
+    if (precompiled_on && PrecompiledProgressOn(instance)) {
+        build->stored_name = std::move(record.name); // FIX-SGT-440
+    }
     pending_builds.emplace(record.key, build);
     QueueBackgroundBuild(build);
     return true;

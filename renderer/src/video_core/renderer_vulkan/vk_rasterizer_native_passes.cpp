@@ -1,4 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
+#include <atomic>
+
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -180,6 +182,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     GpuTimeBegin(s); // DIAG-GT7-001: the first segment is the wait for earlier GPU work
     ++s.serial;        // OPT-015
     ForgetBindings(s); // OPT-014
+    s.full_barrier_mark = ~u64{0}; // PERF-SGT-447: a list's first full barrier is always recorded
     // What was recorded before this list (earlier lists, the presenter) is finished first.
     GlobalBarrier();
     MakePendingMirrors(); // NAT-150: behind the barrier the list starts with anyway
@@ -808,11 +811,25 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
     }
 }
 
+namespace {
+/// FIX-SGT-357: set by the renderer before its first OcclusionPredicationOn: false on AMD GPUs.
+std::atomic<bool> occlusion_predication_default{true};
+} // namespace
+
+void NativeRenderer::SetOcclusionPredicationDefault(bool on) {
+    occlusion_predication_default.store(on, std::memory_order_relaxed);
+}
+
 bool NativeRenderer::OcclusionPredicationOn() {
     // FIX-SGT-314: SHADGT_OCCLUSION_PREDICATION=0 draws every predicated draw, as before.
+    // FIX-SGT-357: off by default on AMD GPUs, where it lost the GPU in GT7 races (RyGT #273,
+    // RX 9060 XT); =1 turns it on there.
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_OCCLUSION_PREDICATION");
-        return !(env && env[0] == '0');
+        if (env && *env) {
+            return env[0] != '0';
+        }
+        return occlusion_predication_default.load(std::memory_order_relaxed);
     }();
     return on;
 }
@@ -1011,7 +1028,28 @@ void DiagNotePassEnd(std::source_location where) {
 #endif
 
 
-void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) {
+void NativeRenderer::FlushFeedbackHold(void* stream) {
+    Stream& s = *static_cast<Stream*>(stream);
+    if (!s.fb_held) return;
+    s.fb_held = false;
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<u32>(s.fb_restore.size()),
+        .pImageMemoryBarriers = s.fb_restore.data(),
+    });
+}
+
+void NativeRenderer::ReleaseFeedbackHold(Stream& s) {
+    if (!s.fb_held) return;
+    if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(nullptr, nullptr);
+    FlushFeedbackHold(&s);
+}
+
+void NativeRenderer::GlobalBarrier(std::source_location where) {
+    GlobalBarrierWith({}, where);
+}
+
+void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
+                                       [[maybe_unused]] std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GlobalBarrier}; // DIAG-SGT-023
 #if !defined(NDEBUG)
     {
@@ -1027,17 +1065,40 @@ void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) 
     Stream& s = Ctx().stream;
     EndRendering(0, where);
     ++s.resource_recording_serial;
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-    };
-    s.cmd.pipelineBarrier2(vk::DependencyInfo{
-        .memoryBarrierCount = 1,
-        .pMemoryBarriers = &barrier,
-    }, where);
+    // PERF-SGT-447: nothing recorded into this list's ring since its last full barrier: that one
+    // already ordered everything before it against everything after, so this would only make the
+    // GPU stop once more (in GT7 races ~30 a frame: a dispatch's barrier straight before a region
+    // snapshot's, a list's first barrier straight before a dispatch's). The bookkeeping below
+    // still runs. Image barriers (layout changes) are always recorded. With the feedback merge
+    // (RecordDraw) ~75 fewer barriers a frame, but no frame-time change could be measured: the GPU
+    // is already idle at a repeated barrier (Tokyo replay, RTX 4070 laptop, in-run A/B over 6 min:
+    // -0.14 +- 0.42 ms a frame).
+    // SHADGT_NATIVE_SKIP_REPEAT_BARRIERS=0 records every one (and keeps a feedback draw's full
+    // barrier and layout change apart, RecordDraw).
+    static const bool skip_repeats = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SKIP_REPEAT_BARRIERS");
+        return !(env && env[0] == '0');
+    }();
+    CommandRing* const ring = s.cmd.Ring();
+    const bool repeat = skip_repeats && images.empty() && ring && s.full_barrier_ring == ring &&
+                        s.full_barrier_mark == ring->Recorded();
+    if (!repeat) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+            .imageMemoryBarrierCount = static_cast<u32>(images.size()),
+            .pImageMemoryBarriers = images.data(),
+        }, where);
+    }
     GpuTimeMark(s); // DIAG-GT7-001
+    s.full_barrier_ring = ring; // PERF-SGT-447
+    if (ring) s.full_barrier_mark = ring->Recorded();
     s.written.clear();
     s.buffers_written = false;
     s.attach_dirty.clear();

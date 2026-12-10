@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -251,8 +252,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         liverpool->on_command_buffer_start = [this] { ReadAheadAtBufferStart(); };
     }
     PipelineUses::Preload(); // FIX-SGT-192: the use counts are read here, not by a draw
-    g_tess_lds_off_by_default.store(instance.GetDriverID() == vk::DriverId::eAmdProprietary,
-                                    std::memory_order_relaxed); // PERF-SGT-155
     // FIX-SGT-289 (RyGT #220): no relaxed float by default on NVIDIA drivers 600+ (black GT7 tyres).
     Shader::relaxed_float_default.store(
         !(instance.GetVendorID() == 0x10DE && ((instance.GetDriverVersion() >> 22) & 0x3ff) >= 600),
@@ -365,7 +364,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }(),
         // FIX-SGT-139: GCN code leaves out the shared memory barriers of a 64-thread workgroup,
         // one wave there. RX 7000/9000 on AMD's driver (LLPC) need them too, though their compute
-        // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them).
+        // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them); so do they on
+        // RADV (FIX-SGT-410).
         // SHADGT_LDS_BARRIERS=1: on for any GPU, other value: off; part of the store key.
         .needs_lds_barriers =
             [&] {
@@ -612,6 +612,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #ifndef NDEBUG
                     prewarm_stats.since = std::chrono::steady_clock::now();
 #endif
+                    // FIX-SGT-440: the record of the builds finished so far, while they run.
+                    precompiled_saver = std::jthread{
+                        [this](std::stop_token stop) { PrecompiledProgressSaver(stop); }};
                     prewarm_reader = std::jthread{[this](std::stop_token stop) {
                         PrewarmRead(stop);
                         // FIX-SGT-255: once every queued build is done (the hold's limit may let
@@ -703,7 +706,9 @@ PipelineCache::~PipelineCache() {
     }
     // Join producers and compiler workers while their cache, shader modules and descriptor
     // heap are still alive. Do not serialize the driver cache concurrently with teardown.
+    precompiled_saver.request_stop(); // FIX-SGT-440: before the cache it measures goes
     prewarm_reader.request_stop();
+    if (precompiled_saver.joinable()) precompiled_saver.join();
     if (prewarm_reader.joinable()) prewarm_reader.join();
     translate_workers.reset();
     build_workers.reset();
@@ -934,6 +939,17 @@ void PipelineCache::CreateDriverCache() {
         driver_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
             fmt::format("{}-{:04x}-{:04x}-{:08x}-{}.vkpipelinecache", serial,
                         identity.vendorID, identity.deviceID, identity.driverVersion, uuid);
+        {
+            // FIX-SGT-442: this driver's caches are the newest; other drivers' beyond the kept
+            // ones go (a driver update left a whole cache behind each time).
+            const auto driver = fmt::format("{:04x}-{:04x}-{:08x}-{}", identity.vendorID,
+                                            identity.deviceID, identity.driverVersion, uuid);
+            const auto cache_dir = driver_cache_path.parent_path();
+            Storage::Prune::Touch(cache_dir / fmt::format("{}-pipelines-{}", serial, driver));
+            Storage::Prune::Touch(driver_cache_path);
+            Storage::DataBase::Instance().RemoveLater(Storage::Prune::ExtraDriverCaches(
+                cache_dir, serial, driver, Storage::Prune::KeepCount()));
+        }
         // FIX-SGT-192: with every pipeline kept in a file of its own (binaries or a driver
         // cache each), the shared driver cache holds only fast links and pipelines without a
         // key. It gets a file of its own, so the full one of earlier builds is not loaded whole

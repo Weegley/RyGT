@@ -110,6 +110,7 @@ std::optional<PipelineCache::Result> PipelineCache::TryLegacyProgram(
         if (permutation.stored) {
             permutation.stored = false;
             permutation.module = LoadStoredModule(params.hash, perm_idx, store);
+            permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
             if (!permutation.module) {
                 permutation.info.reset();
                 continue;
@@ -480,10 +481,12 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         auto& boundary = stored_perm_end[params.hash];
         boundary = std::max(boundary, it_pgm.value()->modules.size());
         if (boundary != 0) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             LOG_WARNING(Render_Vulkan,
                         "FIX-018/020: translating {}_{:#x} again (fixes {:#x}, {} stored "
                         "permutations)",
                         hw_stage, params.hash, needed_fixes, boundary);
+#endif
             if (!it_pgm.value()->modules.empty()) {
                 // Pipelines already built keep the old modules alive.
                 retired_programs.push_back(std::move(it_pgm.value()));
@@ -708,6 +711,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             // PERF-032: a stored translation matched; its SPIR-V is read now.
             permutation.stored = false;
             permutation.module = LoadStoredModule(params.hash, perm_idx);
+            permutation.reloadable = static_cast<bool>(permutation.module); // FIX-SGT-396
             if (!permutation.module) {
                 permutation.info.reset();
                 if (memo_usable) {
@@ -886,7 +890,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // input). The stored key must use the unmodified runtime info, or it never matches the next
     // lookup and the same module is recompiled for every draw.
     auto compile_runtime_info = runtime_info;
+    NewShaderWork new_shader; // FIX-SGT-411: a store miss translated here, on the command thread
+    new_shader.Take();
     const auto module = CompileModule(*info, compile_runtime_info, params.code, perm_idx, binding);
+    new_shader.Release();
+    info->new_this_session = true;
     if (!module) {
         // A failed allocation/translation must not install a permanently unmatched null module.
         binding = start;

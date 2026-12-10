@@ -361,6 +361,7 @@ void NativeRenderer::ProbeWatchedPictures() {
 
 void NativeRenderer::EvictImages() {
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
+    ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped
     Native::SlowCallTrace<4> trace{true, "frame-retirement",
         {"completed-views", "cold-mirrors", "kept-textures", "cold-images"}};
     ProbeWatchedPictures(); // FIX-156 (diagnosis)
@@ -865,6 +866,7 @@ void NativeRenderer::EvictImages() {
             recycle_early += registry->EvictListed(idle, frame - RecycleIdleFrames, on_evict);
         }
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (newly_kept != 0) {
         static std::atomic<u32> logged{};
         if (const u32 n = logged++; n < 20 || n % 100 == 0) {
@@ -872,6 +874,7 @@ void NativeRenderer::EvictImages() {
                         "time ({:.1f} MB kept in all)", newly_kept, kept_bytes / 1048576.0);
         }
     }
+#endif
 }
 
 } // namespace Vulkan
